@@ -8,13 +8,17 @@ import java.awt.GridLayout;
 import java.awt.Point;
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import javax.inject.Inject;
 import javax.swing.BorderFactory;
 import javax.swing.Icon;
 import javax.swing.ImageIcon;
 import javax.swing.JButton;
+import javax.swing.JComboBox;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
@@ -28,22 +32,39 @@ import net.runelite.client.ui.ColorScheme;
 import net.runelite.client.ui.DynamicGridLayout;
 import net.runelite.client.ui.FontManager;
 import net.runelite.client.ui.PluginPanel;
+import net.runelite.client.ui.components.materialtabs.MaterialTab;
+import net.runelite.client.ui.components.materialtabs.MaterialTabGroup;
 import net.runelite.client.util.ImageUtil;
 import net.runelite.client.util.LinkBrowser;
 import net.runelite.client.util.SwingUtil;
 
 /**
- * Side panel showing inventory items whose left-click has been swapped by Menu Entry Swapper
- * or another plugin.
+ * Side panel listing every changed right-click menu with two views:
+ * <ul>
+ *     <li><b>By Plugin</b> — filterable by the plugin making the change</li>
+ *     <li><b>By Change</b> — filterable by what the menu is swapped to or what is hidden</li>
+ * </ul>
  */
 class ViewCustomMenuSwapsPanel extends PluginPanel
 {
+	enum ViewTab
+	{
+		BY_PLUGIN,
+		BY_CHANGE
+	}
+
+	static final String FILTER_ALL = "__ALL__";
+	static final String FILTER_ALL_SWAPS = "__ALL_SWAPS__";
+	static final String FILTER_ALL_HIDDEN = "__ALL_HIDDEN__";
+
 	private static final String GITHUB_URL = "https://github.com/dojr/view-custom-menu-swaps";
 	private static final Icon GITHUB_ICON;
 	private static final Icon GITHUB_HOVER_ICON;
+	private static final Color HIDE_COLOR = new Color(235, 130, 130);
 	private static final Border PANEL_BORDER = new EmptyBorder(10, 10, 10, 10);
 	private static final Border EMPTY_BORDER = BorderFactory.createEmptyBorder();
 	private static final Border HEADING_BORDER = new EmptyBorder(8, 0, 2, 0);
+	private static final Border ROW_PADDING = new EmptyBorder(4, 6, 4, 6);
 	private static Font cachedLabelFont;
 	private static Dimension cachedLabelSize;
 
@@ -54,48 +75,118 @@ class ViewCustomMenuSwapsPanel extends PluginPanel
 		GITHUB_HOVER_ICON = new ImageIcon(githubIcon);
 	}
 
-	private final class ClickEntry
+	static final class FilterOption
 	{
-		final ChangedClick click;
-		final String lowerName;
-		private JPanel row;
+		final String key;
+		final String label;
 
-		ClickEntry(ChangedClick click)
+		FilterOption(String key, String label)
 		{
-			this.click = click;
-			this.lowerName = click.getName().toLowerCase(Locale.ROOT);
+			this.key = key;
+			this.label = label;
 		}
 
-		JPanel getRow()
+		@Override
+		public String toString()
 		{
-			if (row == null)
-			{
-				row = buildRow(click);
-			}
-			return row;
+			return label;
 		}
 	}
 
-	private final LeftClickTracker leftClickTracker;
+	private final class ChangeEntry
+	{
+		final MenuChange change;
+		final String searchText;
+		final String actionGroupKey;
+		final String actionDisplayLabel;
+		private JPanel pluginRow;
+		private JPanel changeRow;
+
+		ChangeEntry(MenuChange change)
+		{
+			this.change = change;
+			this.actionGroupKey = change.getActionGroupKey();
+			this.actionDisplayLabel = change.getActionDisplayLabel();
+			StringBuilder sb = new StringBuilder();
+			sb.append(change.getTarget()).append(' ')
+				.append(change.getOption()).append(' ')
+				.append(change.getPlugin()).append(' ')
+				.append(change.getTargetKind().getLabel());
+			if (change.getOriginalOption() != null)
+			{
+				sb.append(' ').append(change.getOriginalOption());
+			}
+			if (change.getContext() != null)
+			{
+				sb.append(' ').append(change.getContext());
+			}
+			if (change.isHideLike())
+			{
+				sb.append(" hide hidden");
+			}
+			this.searchText = sb.toString().toLowerCase(Locale.ROOT);
+		}
+
+		JPanel getRow(boolean includePluginInSubtitle)
+		{
+			if (includePluginInSubtitle)
+			{
+				if (changeRow == null)
+				{
+					changeRow = buildRow(change, true);
+				}
+				return changeRow;
+			}
+			if (pluginRow == null)
+			{
+				pluginRow = buildRow(change, false);
+			}
+			return pluginRow;
+		}
+	}
+
+	private final MenuChangeTracker menuChangeTracker;
 	private final ItemManager itemManager;
-	private final JTextField searchField = createSearchField("Search items", this::searchChanged);
+	private final JTextField searchField = createSearchField("Search menus, actions, plugins", this::filterChanged);
+	private final JComboBox<FilterOption> pluginFilterBox = new JComboBox<>();
+	private final JComboBox<FilterOption> changeFilterBox = new JComboBox<>();
+	private final JPanel filterHolder = new JPanel(new BorderLayout());
 	private final JPanel rows = new JPanel(new DynamicGridLayout(0, 1, 0, 2));
 	private final JScrollPane scrollPane;
+	private final MaterialTabGroup tabGroup = new MaterialTabGroup();
+	private final MaterialTab byPluginTab;
+	private final MaterialTab byChangeTab;
 
-	// Null until loaded; sorted by ChangedClick.Source then name
-	private List<ClickEntry> clickEntries;
+	private List<ChangeEntry> entries;
+	private ViewTab currentTab = ViewTab.BY_PLUGIN;
+	private String selectedPluginKey = FILTER_ALL;
+	private String selectedChangeKey = FILTER_ALL;
+	private boolean updatingCombos;
 	private boolean active;
 
 	@Inject
-	ViewCustomMenuSwapsPanel(LeftClickTracker leftClickTracker, ItemManager itemManager)
+	ViewCustomMenuSwapsPanel(MenuChangeTracker menuChangeTracker, ItemManager itemManager)
 	{
 		super(false);
-		this.leftClickTracker = leftClickTracker;
+		this.menuChangeTracker = menuChangeTracker;
 		this.itemManager = itemManager;
 
 		setLayout(new BorderLayout(0, 8));
 		setBackground(ColorScheme.DARK_GRAY_COLOR);
 		setBorder(PANEL_BORDER);
+
+		configureCombo(pluginFilterBox, () ->
+		{
+			FilterOption selected = (FilterOption) pluginFilterBox.getSelectedItem();
+			selectedPluginKey = selected != null ? selected.key : FILTER_ALL;
+			filterChanged();
+		});
+		configureCombo(changeFilterBox, () ->
+		{
+			FilterOption selected = (FilterOption) changeFilterBox.getSelectedItem();
+			selectedChangeKey = selected != null ? selected.key : FILTER_ALL;
+			filterChanged();
+		});
 
 		rows.setBackground(ColorScheme.DARK_GRAY_COLOR);
 		JPanel north = new JPanel(new BorderLayout());
@@ -105,14 +196,35 @@ class ViewCustomMenuSwapsPanel extends PluginPanel
 		scrollPane.setBorder(EMPTY_BORDER);
 		scrollPane.setHorizontalScrollBarPolicy(JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
 
-		JPanel header = new JPanel(new BorderLayout(0, 6));
-		header.setOpaque(false);
-		header.add(buildTitle(), BorderLayout.NORTH);
-		header.add(searchField, BorderLayout.CENTER);
-		header.add(createSmallLabel("<html>What changes the left-click of items.<br>"
-			+ "Hover items to check for other plugins.</html>"), BorderLayout.SOUTH);
+		byPluginTab = new MaterialTab("By Plugin", tabGroup, null);
+		byPluginTab.setOnSelectEvent(() ->
+		{
+			switchTab(ViewTab.BY_PLUGIN);
+			return true;
+		});
+		byChangeTab = new MaterialTab("By Change", tabGroup, null);
+		byChangeTab.setOnSelectEvent(() ->
+		{
+			switchTab(ViewTab.BY_CHANGE);
+			return true;
+		});
+		tabGroup.addTab(byPluginTab);
+		tabGroup.addTab(byChangeTab);
+		tabGroup.select(byPluginTab);
 
-		add(header, BorderLayout.NORTH);
+		filterHolder.setOpaque(false);
+		filterHolder.add(pluginFilterBox, BorderLayout.CENTER);
+
+		JPanel controls = new JPanel(new DynamicGridLayout(0, 1, 0, 6));
+		controls.setOpaque(false);
+		controls.add(buildTitle());
+		controls.add(tabGroup);
+		controls.add(filterHolder);
+		controls.add(searchField);
+		controls.add(createSmallLabel("<html>Right-click menus changed by your plugins.<br>"
+			+ "Hover or right-click in-game to catch others.</html>"));
+
+		add(controls, BorderLayout.NORTH);
 		add(scrollPane, BorderLayout.CENTER);
 	}
 
@@ -131,11 +243,14 @@ class ViewCustomMenuSwapsPanel extends PluginPanel
 
 	void reset()
 	{
-		clickEntries = null;
+		entries = null;
+		selectedPluginKey = FILTER_ALL;
+		selectedChangeKey = FILTER_ALL;
 		if (!searchField.getText().isEmpty())
 		{
 			searchField.setText("");
 		}
+		rebuildFilterOptions();
 		rows.removeAll();
 		rows.revalidate();
 		rows.repaint();
@@ -155,16 +270,54 @@ class ViewCustomMenuSwapsPanel extends PluginPanel
 
 	void refresh()
 	{
-		leftClickTracker.getChangedClicks(changedClicks ->
+		menuChangeTracker.getMenuChanges(changes ->
 		{
-			List<ClickEntry> entries = new ArrayList<>(changedClicks.size());
-			for (ChangedClick click : changedClicks)
+			List<ChangeEntry> loaded = new ArrayList<>(changes.size());
+			for (MenuChange change : changes)
 			{
-				entries.add(new ClickEntry(click));
+				loaded.add(new ChangeEntry(change));
 			}
-			clickEntries = entries;
+			entries = loaded;
+			rebuildFilterOptions();
 			showRows();
 		});
+	}
+
+	void selectTab(ViewTab tab)
+	{
+		if (tab == ViewTab.BY_PLUGIN)
+		{
+			tabGroup.select(byPluginTab);
+		}
+		else
+		{
+			tabGroup.select(byChangeTab);
+		}
+	}
+
+	void selectPluginFilter(String key)
+	{
+		selectedPluginKey = key != null ? key : FILTER_ALL;
+		selectComboByKey(pluginFilterBox, selectedPluginKey);
+		filterChanged();
+	}
+
+	void selectChangeFilter(String key)
+	{
+		selectedChangeKey = key != null ? key : FILTER_ALL;
+		selectComboByKey(changeFilterBox, selectedChangeKey);
+		filterChanged();
+	}
+
+	private void switchTab(ViewTab tab)
+	{
+		currentTab = tab;
+		filterHolder.removeAll();
+		filterHolder.add(tab == ViewTab.BY_PLUGIN ? pluginFilterBox : changeFilterBox, BorderLayout.CENTER);
+		filterHolder.revalidate();
+		filterHolder.repaint();
+		scrollPane.getViewport().setViewPosition(new Point());
+		showRows();
 	}
 
 	private JPanel buildTitle()
@@ -186,15 +339,90 @@ class ViewCustomMenuSwapsPanel extends PluginPanel
 		return titleRow;
 	}
 
-	private void searchChanged()
+	private void filterChanged()
 	{
 		scrollPane.getViewport().setViewPosition(new Point());
 		showRows();
 	}
 
+	private void rebuildFilterOptions()
+	{
+		updatingCombos = true;
+		try
+		{
+			List<ChangeEntry> list = entries != null ? entries : List.of();
+
+			// Plugin filter options
+			Map<String, Integer> pluginCounts = new LinkedHashMap<>();
+			int swapCount = 0;
+			int hideCount = 0;
+			Map<String, Integer> actionCounts = new LinkedHashMap<>();
+			Map<String, String> actionLabels = new LinkedHashMap<>();
+			Map<String, Boolean> actionIsHide = new LinkedHashMap<>();
+
+			for (ChangeEntry entry : list)
+			{
+				pluginCounts.merge(entry.change.getPlugin(), 1, Integer::sum);
+				if (entry.change.isHideLike())
+				{
+					hideCount++;
+				}
+				else
+				{
+					swapCount++;
+				}
+				actionCounts.merge(entry.actionGroupKey, 1, Integer::sum);
+				actionLabels.putIfAbsent(entry.actionGroupKey, entry.actionDisplayLabel);
+				actionIsHide.putIfAbsent(entry.actionGroupKey, entry.change.isHideLike());
+			}
+
+			pluginFilterBox.removeAllItems();
+			pluginFilterBox.addItem(new FilterOption(FILTER_ALL, "All plugins (" + list.size() + ")"));
+			for (Map.Entry<String, Integer> e : pluginCounts.entrySet())
+			{
+				pluginFilterBox.addItem(new FilterOption(e.getKey(), e.getKey() + " (" + e.getValue() + ")"));
+			}
+			if (!selectComboByKey(pluginFilterBox, selectedPluginKey))
+			{
+				selectedPluginKey = FILTER_ALL;
+				pluginFilterBox.setSelectedIndex(0);
+			}
+
+			// Change filter options
+			changeFilterBox.removeAllItems();
+			changeFilterBox.addItem(new FilterOption(FILTER_ALL, "All changes (" + list.size() + ")"));
+			if (swapCount > 0)
+			{
+				changeFilterBox.addItem(new FilterOption(FILTER_ALL_SWAPS, "All swaps (" + swapCount + ")"));
+			}
+			if (hideCount > 0)
+			{
+				changeFilterBox.addItem(new FilterOption(FILTER_ALL_HIDDEN, "All hidden (" + hideCount + ")"));
+			}
+
+			List<String> sortedActions = new ArrayList<>(actionCounts.keySet());
+			sortedActions.sort(Comparator
+				.comparing((String k) -> Boolean.TRUE.equals(actionIsHide.get(k)))
+				.thenComparing(k -> actionLabels.getOrDefault(k, k), String.CASE_INSENSITIVE_ORDER));
+			for (String key : sortedActions)
+			{
+				changeFilterBox.addItem(new FilterOption(key, actionLabels.get(key) + " (" + actionCounts.get(key) + ")"));
+			}
+			if (!selectComboByKey(changeFilterBox, selectedChangeKey))
+			{
+				selectedChangeKey = FILTER_ALL;
+				changeFilterBox.setSelectedIndex(0);
+			}
+		}
+		finally
+		{
+			updatingCombos = false;
+		}
+	}
+
 	private void showRows()
 	{
-		if (clickEntries == null)
+		if (entries == null)
 		{
 			return;
 		}
@@ -203,71 +431,206 @@ class ViewCustomMenuSwapsPanel extends PluginPanel
 		String search = searchField.getText().trim().toLowerCase(Locale.ROOT);
 		boolean searching = !search.isEmpty();
 
-		ChangedClick.Source currentHeading = null;
-		for (ClickEntry entry : clickEntries)
+		if (currentTab == ViewTab.BY_PLUGIN)
 		{
-			if (searching && !entry.lowerName.contains(search))
-			{
-				continue;
-			}
-			ChangedClick.Source source = entry.click.getSource();
-			if (source != currentHeading)
-			{
-				rows.add(buildHeading(source));
-				currentHeading = source;
-			}
-			rows.add(entry.getRow());
+			showByPluginRows(search, searching);
+		}
+		else
+		{
+			showByChangeRows(search, searching);
 		}
 
 		if (rows.getComponentCount() == 0)
 		{
-			rows.add(createSmallLabel(searching ? "Nothing found" : "No changes found"));
+			boolean filtered = searching
+				|| (currentTab == ViewTab.BY_PLUGIN && !FILTER_ALL.equals(selectedPluginKey))
+				|| (currentTab == ViewTab.BY_CHANGE && !FILTER_ALL.equals(selectedChangeKey));
+			rows.add(createSmallLabel(filtered ? "Nothing found" : "No changes found"));
 		}
 		rows.revalidate();
 		rows.repaint();
 	}
 
-	private static JLabel buildHeading(ChangedClick.Source source)
+	private void showByPluginRows(String search, boolean searching)
 	{
-		String text = source == ChangedClick.Source.MENU_ENTRY_SWAPPER
-			? "Menu Entry Swapper"
-			: "Other plugins";
-		JLabel heading = new JLabel(text);
+		String currentHeading = null;
+		boolean filterPlugin = !FILTER_ALL.equals(selectedPluginKey);
+
+		for (ChangeEntry entry : entries)
+		{
+			if (filterPlugin && !selectedPluginKey.equals(entry.change.getPlugin()))
+			{
+				continue;
+			}
+			if (searching && !entry.searchText.contains(search))
+			{
+				continue;
+			}
+			String plugin = entry.change.getPlugin();
+			if (!plugin.equals(currentHeading))
+			{
+				rows.add(buildPluginHeading(plugin));
+				currentHeading = plugin;
+			}
+			rows.add(entry.getRow(false));
+		}
+	}
+
+	private void showByChangeRows(String search, boolean searching)
+	{
+		List<ChangeEntry> matched = new ArrayList<>();
+		for (ChangeEntry entry : entries)
+		{
+			if (!matchesChangeFilter(entry))
+			{
+				continue;
+			}
+			if (searching && !entry.searchText.contains(search))
+			{
+				continue;
+			}
+			matched.add(entry);
+		}
+
+		matched.sort(Comparator
+			.comparing((ChangeEntry e) -> e.change.isHideLike())
+			.thenComparing(e -> e.actionDisplayLabel, String.CASE_INSENSITIVE_ORDER)
+			.thenComparing(e -> e.change.getTarget(), String.CASE_INSENSITIVE_ORDER)
+			.thenComparing(e -> e.change.getPlugin(), String.CASE_INSENSITIVE_ORDER));
+
+		String currentHeadingKey = null;
+		for (ChangeEntry entry : matched)
+		{
+			if (!entry.actionGroupKey.equals(currentHeadingKey))
+			{
+				rows.add(buildActionHeading(entry.actionDisplayLabel, entry.change.isHideLike()));
+				currentHeadingKey = entry.actionGroupKey;
+			}
+			rows.add(entry.getRow(true));
+		}
+	}
+
+	private boolean matchesChangeFilter(ChangeEntry entry)
+	{
+		if (FILTER_ALL.equals(selectedChangeKey))
+		{
+			return true;
+		}
+		if (FILTER_ALL_SWAPS.equals(selectedChangeKey))
+		{
+			return entry.change.isSwapLike();
+		}
+		if (FILTER_ALL_HIDDEN.equals(selectedChangeKey))
+		{
+			return entry.change.isHideLike();
+		}
+		return selectedChangeKey.equals(entry.actionGroupKey);
+	}
+
+	private static JLabel buildPluginHeading(String pluginName)
+	{
+		JLabel heading = new JLabel(pluginName);
 		heading.setForeground(Color.WHITE);
 		heading.setFont(FontManager.getRunescapeBoldFont());
 		heading.setBorder(HEADING_BORDER);
-		if (source == ChangedClick.Source.MENU_ENTRY_SWAPPER)
+		if (ConfigMenuChangeCollector.PLUGIN_MES.equals(pluginName))
 		{
-			heading.setToolTipText("These also apply to other versions of the item, such as other doses");
+			heading.setToolTipText("Custom swaps and enabled built-in swaps from RuneLite's Menu Entry Swapper");
 		}
-		else
+		else if (ConfigMenuChangeCollector.PLUGIN_OTHER.equals(pluginName))
 		{
-			heading.setToolTipText("<html>Seen while hovering. RuneLite does not tell which plugin made the change.<br>"
-				+ "Menu Entry Swapper's built-in swaps are listed here too.</html>");
+			heading.setToolTipText("<html>Observed while hovering or right-clicking in-game.<br>"
+				+ "RuneLite does not report which plugin made the change.</html>");
 		}
 		return heading;
 	}
 
-	private JPanel buildRow(ChangedClick click)
+	private static JLabel buildActionHeading(String label, boolean isHide)
 	{
-		boolean unchanged = click.getOption().equals(click.getOriginalOption());
-		JLabel options = createNameLabel(unchanged
-			? "Stays " + click.getOption()
-			: click.getOriginalOption() + " -> " + click.getOption());
-		options.setFont(FontManager.getRunescapeSmallFont());
-		options.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
+		JLabel heading = new JLabel(label);
+		heading.setForeground(isHide ? HIDE_COLOR : Color.WHITE);
+		heading.setFont(FontManager.getRunescapeBoldFont());
+		heading.setBorder(HEADING_BORDER);
+		return heading;
+	}
+
+	private JPanel buildRow(MenuChange change, boolean includePluginInSubtitle)
+	{
+		String subtitleText = includePluginInSubtitle
+			? change.getChangeSummary() + " · " + change.getPlugin()
+			: change.getChangeSummary();
+
+		JLabel subtitle = createNameLabel(subtitleText);
+		subtitle.setFont(FontManager.getRunescapeSmallFont());
+		subtitle.setForeground(change.isHideLike() ? HIDE_COLOR : ColorScheme.LIGHT_GRAY_COLOR);
 
 		JPanel text = new JPanel(new GridLayout(2, 1));
 		text.setOpaque(false);
-		text.add(createNameLabel(click.getName()));
-		text.add(options);
+		text.add(createNameLabel(change.getTarget()));
+		text.add(subtitle);
 
 		JPanel row = new JPanel(new BorderLayout(6, 0));
 		row.setBackground(ColorScheme.DARKER_GRAY_COLOR);
-		row.setToolTipText(click.getName());
-		row.add(new ItemIcon(itemManager, click.getItemId()), BorderLayout.WEST);
+		row.setToolTipText(buildTooltip(change));
+		if (change.getItemId() >= 0)
+		{
+			row.add(new ItemIcon(itemManager, change.getItemId()), BorderLayout.WEST);
+		}
+		else
+		{
+			row.setBorder(ROW_PADDING);
+		}
 		row.add(text, BorderLayout.CENTER);
 		return row;
+	}
+
+	private static String buildTooltip(MenuChange change)
+	{
+		StringBuilder sb = new StringBuilder("<html>");
+		sb.append("<b>").append(escapeHtml(change.getTarget())).append("</b><br>");
+		sb.append("Plugin: ").append(escapeHtml(change.getPlugin())).append("<br>");
+		sb.append("Type: ").append(escapeHtml(change.getTargetKind().getLabel())).append("<br>");
+		sb.append("Change: ").append(escapeHtml(change.getChangeSummary()));
+		sb.append("</html>");
+		return sb.toString();
+	}
+
+	private static String escapeHtml(String raw)
+	{
+		if (raw == null)
+		{
+			return "";
+		}
+		return raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+	}
+
+	private void configureCombo(JComboBox<FilterOption> combo, Runnable onSelect)
+	{
+		combo.setBackground(ColorScheme.DARKER_GRAY_COLOR);
+		combo.setForeground(Color.WHITE);
+		combo.setFocusable(false);
+		combo.setPreferredSize(new Dimension(0, 26));
+		combo.addActionListener(e ->
+		{
+			if (!updatingCombos)
+			{
+				onSelect.run();
+			}
+		});
+	}
+
+	private static boolean selectComboByKey(JComboBox<FilterOption> combo, String key)
+	{
+		for (int i = 0; i < combo.getItemCount(); i++)
+		{
+			FilterOption opt = combo.getItemAt(i);
+			if (opt != null && opt.key.equals(key))
+			{
+				combo.setSelectedIndex(i);
+				return true;
+			}
+		}
+		return false;
 	}
 
 	private static JTextField createSearchField(String placeholder, Runnable onChange)

@@ -1,5 +1,6 @@
 package com.viewcustommenuswaps;
 
+import com.google.gson.Gson;
 import com.google.inject.Guice;
 import com.google.inject.Injector;
 import com.google.inject.Singleton;
@@ -19,13 +20,19 @@ import javax.swing.JPanel;
 import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
 import net.runelite.api.Client;
+import net.runelite.api.EntityOps;
 import net.runelite.api.GameState;
 import net.runelite.api.ItemComposition;
 import net.runelite.api.KeyCode;
 import net.runelite.api.Menu;
 import net.runelite.api.MenuAction;
 import net.runelite.api.MenuEntry;
+import net.runelite.api.NPCComposition;
+import net.runelite.api.ObjectComposition;
+import net.runelite.api.ParamID;
 import net.runelite.api.events.GameStateChanged;
+import net.runelite.api.events.MenuEntryAdded;
+import net.runelite.api.events.MenuOpened;
 import net.runelite.api.events.PostMenuSort;
 import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.widgets.Widget;
@@ -42,6 +49,8 @@ import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.ui.DynamicGridLayout;
 import net.runelite.client.util.AsyncBufferedImage;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import org.junit.Before;
 import org.junit.Test;
 import static org.mockito.ArgumentMatchers.anyInt;
@@ -53,7 +62,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 /**
- * Drives the real panel, tracker, and plugin. Only the game client is faked.
+ * Drives the real panel, tracker, config collector, and plugin with only the RuneLite client mocked.
  */
 public class ViewCustomMenuSwapsTest
 {
@@ -61,6 +70,8 @@ public class ViewCustomMenuSwapsTest
 	private static final int IRON_ORE = 440;
 	private static final int DRAGON_DAGGER = 1215;
 	private static final int RING_OF_DUELING = 2552;
+	private static final int BANK_BOOTH_OBJECT_ID = 10583;
+	private static final int BANKER_NPC_ID = 1613;
 
 	private static class FakeClientThread extends ClientThread
 	{
@@ -109,11 +120,14 @@ public class ViewCustomMenuSwapsTest
 
 	private final Map<Integer, String> itemNames = new HashMap<>();
 	private final Map<String, String> config = new HashMap<>();
+	private final Map<String, List<String>> configKeys = new HashMap<>();
+	private final List<Plugin> plugins = new ArrayList<>();
 	private final FakeClientThread clientThread = new FakeClientThread();
 	private final Client client = mock(Client.class);
 	private final ItemManager itemManager = mock(ItemManager.class);
 	private final ConfigManager configManager = mock(ConfigManager.class);
 	private final PluginManager pluginManager = mock(PluginManager.class);
+	private final Gson gson = new Gson();
 
 	private boolean freeWorld;
 	private Injector injector;
@@ -128,6 +142,8 @@ public class ViewCustomMenuSwapsTest
 		itemNames.put(RING_OF_DUELING, "Ring of dueling(8)");
 
 		when(client.getGameState()).thenReturn(GameState.LOGGED_IN);
+		when(pluginManager.getPlugins()).thenAnswer(i -> plugins);
+
 		when(itemManager.getItemComposition(anyInt())).thenAnswer(i ->
 		{
 			ItemComposition composition = mock(ItemComposition.class);
@@ -137,12 +153,16 @@ public class ViewCustomMenuSwapsTest
 			String name = itemNames.getOrDefault(itemId, "Item " + itemId);
 			when(composition.getName()).thenReturn(name + (members && freeWorld ? " (Members)" : ""));
 			when(composition.getMembersName()).thenReturn(name);
+			when(composition.getShiftClickActionIndex()).thenReturn(-1);
 			if (itemId == RING_OF_DUELING)
 			{
 				when(composition.getInventoryActions()).thenReturn(new String[]{null,
 					freeWorld ? null : "Wear", freeWorld ? null : "Rub", null, "Drop"});
 				when(composition.getSubops()).thenReturn(new String[][]{null, null,
 					freeWorld ? null : new String[]{"Castle Wars", "Ferox Enclave"}});
+				when(composition.getStringValue(ParamID.OC_ITEM_OP1)).thenReturn("PvP Arena");
+				when(composition.getStringValue(ParamID.OC_ITEM_OP2)).thenReturn("Castle Wars");
+				when(composition.getStringValue(ParamID.OC_ITEM_OP1_SUBOP1)).thenReturn("Ferox Enclave");
 			}
 			else
 			{
@@ -151,10 +171,29 @@ public class ViewCustomMenuSwapsTest
 			}
 			return composition;
 		});
+
+		ObjectComposition bankBooth = mock(ObjectComposition.class);
+		when(bankBooth.getId()).thenReturn(BANK_BOOTH_OBJECT_ID);
+		when(bankBooth.getName()).thenReturn("Bank booth");
+		when(bankBooth.getActions()).thenReturn(new String[]{"Bank", "Collect", null, null, null});
+		EntityOps boothOps = mock(EntityOps.class);
+		when(boothOps.getOp(0)).thenReturn("Bank");
+		when(boothOps.getOp(1)).thenReturn("Collect");
+		when(bankBooth.getOps()).thenReturn(boothOps);
+		when(client.getObjectDefinition(BANK_BOOTH_OBJECT_ID)).thenReturn(bankBooth);
+
+		NPCComposition banker = mock(NPCComposition.class);
+		when(banker.getId()).thenReturn(BANKER_NPC_ID);
+		when(banker.getName()).thenReturn("Banker");
+		when(banker.getActions()).thenReturn(new String[]{"Talk-to", null, "Bank", "Collect", null});
+		when(client.getNpcDefinition(BANKER_NPC_ID)).thenReturn(banker);
+
 		when(itemManager.getImage(anyInt())).thenAnswer(
 			i -> new AsyncBufferedImage(clientThread, 36, 32, BufferedImage.TYPE_INT_ARGB));
 		when(configManager.getConfiguration(anyString(), anyString()))
-			.thenAnswer(i -> config.get(i.<String>getArgument(1)));
+			.thenAnswer(i -> config.get(i.getArgument(0) + "." + i.getArgument(1)));
+		when(configManager.getConfigurationKeys(anyString()))
+			.thenAnswer(i -> configKeys.getOrDefault(i.getArgument(0), List.of()));
 
 		injector = Guice.createInjector(binder ->
 		{
@@ -165,117 +204,242 @@ public class ViewCustomMenuSwapsTest
 			binder.bind(PluginManager.class).toInstance(pluginManager);
 			binder.bind(ClientToolbar.class).toInstance(mock(ClientToolbar.class));
 			binder.bind(EventBus.class).toInstance(mock(EventBus.class));
+			binder.bind(Gson.class).toInstance(gson);
 			binder.bind(ViewCustomMenuSwapsPanel.class).in(Singleton.class);
 		});
 		SwingUtilities.invokeAndWait(() -> panel = injector.getInstance(ViewCustomMenuSwapsPanel.class));
 	}
 
 	@Test
-	public void listsMenuEntrySwapperChangesFromSettings() throws Exception
+	public void collectsAllMesCustomSwapCategoriesAndHides() throws Exception
 	{
-		Plugin swapper = mockSwapperPlugin(true);
-		when(configManager.getConfigurationKeys("menuentryswapper.item_")).thenReturn(List.of(
+		Plugin mes = registerPlugin("Menu Entry Swapper", true);
+		disableAllDefaultMesBuiltIns();
+
+		// Inventory left-click + shift-click
+		configKeys.put("menuentryswapper.item_", List.of(
 			"menuentryswapper.item_" + COPPER_ORE,
 			"menuentryswapper.item_" + DRAGON_DAGGER,
 			"menuentryswapper.item_" + RING_OF_DUELING));
-		config.put("item_" + COPPER_ORE, "4");
-		config.put("item_" + DRAGON_DAGGER, "-1");
-		config.put("item_" + RING_OF_DUELING, String.valueOf("Ferox Enclave".hashCode()));
+		config.put("menuentryswapper.item_" + COPPER_ORE, "4");
+		config.put("menuentryswapper.item_" + DRAGON_DAGGER, "-1");
+		config.put("menuentryswapper.item_" + RING_OF_DUELING, String.valueOf("Ferox Enclave".hashCode()));
+
+		configKeys.put("shiftclick.item_", List.of("shiftclick.item_" + IRON_ORE));
+		config.put("shiftclick.item_" + IRON_ORE, "4");
+
+		// Worn item left-click (Castle Wars = op 3)
+		configKeys.put("menuentryswapper.wornitem_", List.of("menuentryswapper.wornitem_" + RING_OF_DUELING));
+		config.put("menuentryswapper.wornitem_" + RING_OF_DUELING, "3");
+
+		// Object left-click (Collect = 1) + shift-click (Walk here = -1)
+		configKeys.put("menuentryswapper.object_", List.of(
+			"menuentryswapper.object_" + BANK_BOOTH_OBJECT_ID,
+			"menuentryswapper.object_shift_" + BANK_BOOTH_OBJECT_ID));
+		configKeys.put("menuentryswapper.object_shift_", List.of(
+			"menuentryswapper.object_shift_" + BANK_BOOTH_OBJECT_ID));
+		config.put("menuentryswapper.object_" + BANK_BOOTH_OBJECT_ID, "1");
+		config.put("menuentryswapper.object_shift_" + BANK_BOOTH_OBJECT_ID, "-1");
+
+		// NPC left-click (Bank = 2)
+		configKeys.put("menuentryswapper.npc_", List.of("menuentryswapper.npc_" + BANKER_NPC_ID));
+		config.put("menuentryswapper.npc_" + BANKER_NPC_ID, "2");
+
+		// Built-in hide dead NPC menus
+		config.put("menuentryswapper.removeDeadNpcMenus", "true");
 
 		ViewCustomMenuSwapsPlugin plugin = startPlugin();
 		openPanel();
-		assertEquals(List.of(
-			"Menu Entry Swapper",
-			"Copper ore: Use -> Drop",
-			"Dragon dagger: Wield -> Use",
-			"Ring of dueling(8): Wear -> Ferox Enclave"), rows());
 
-		// Turning off left-click customization clears MES entries on ConfigChanged
-		config.put("leftClickCustomization", "false");
+		List<String> displayed = rows();
+		assertTrue(displayed.contains("Menu Entry Swapper"));
+		assertTrue(displayed.contains("Copper ore: Use -> Drop"));
+		assertTrue(displayed.contains("Dragon dagger: Wield -> Use"));
+		assertTrue(displayed.contains("Ring of dueling(8): Wear -> Ferox Enclave"));
+		assertTrue(displayed.contains("Iron ore: Shift: Use -> Drop"));
+		assertTrue(displayed.contains("Ring of dueling(8): Worn · Remove -> Castle Wars"));
+		assertTrue(displayed.contains("Bank booth: Object · Bank -> Collect"));
+		assertTrue(displayed.contains("Bank booth: Object · Shift: Bank -> Walk here"));
+		assertTrue(displayed.contains("Banker: NPC · Talk-to -> Bank"));
+		assertTrue(displayed.contains("Dead NPCs: NPC · Hide All options (Built-in)"));
+
+		// Turning off left-click customization removes left-click item/worn swaps on ConfigChanged
+		config.put("menuentryswapper.leftClickCustomization", "false");
 		ConfigChanged changed = new ConfigChanged();
 		changed.setGroup("menuentryswapper");
 		changed.setKey("leftClickCustomization");
 		plugin.onConfigChanged(changed);
 		settle();
-		assertEquals(List.of("No changes found"), rows());
 
-		// Re-enabling left-click customization and disabling the swapper plugin
-		config.put("leftClickCustomization", "true");
-		when(pluginManager.isPluginActive(swapper)).thenReturn(false);
-		plugin.onConfigChanged(changed);
+		List<String> afterDisable = rows();
+		assertFalse(afterDisable.contains("Copper ore: Use -> Drop"));
+		assertFalse(afterDisable.contains("Ring of dueling(8): Worn · Remove -> Castle Wars"));
+		assertTrue(afterDisable.contains("Banker: NPC · Talk-to -> Bank"));
+
+		// Disabling MES removes all MES rows
+		when(pluginManager.isPluginActive(mes)).thenReturn(false);
+		plugin.onPluginChanged(new PluginChanged(mes, false));
 		settle();
 		assertEquals(List.of("No changes found"), rows());
 	}
 
 	@Test
-	public void recordsOtherPluginsWhileHovering() throws Exception
+	public void collectsCustomMenuSwapsRegionMenuSwapsDropListsAndGroundItems() throws Exception
 	{
-		ViewCustomMenuSwapsPlugin plugin = startPlugin();
-		openPanel();
+		registerPlugin("Custom Menu Swaps", true);
+		config.put("hotkeyablemenuswaps.customSwaps", "# comment\nattack, bloodveld*\n");
+		config.put("hotkeyablemenuswaps.customShiftSwaps", "bank, banker\n");
+		config.put("hotkeyablemenuswaps.customHides", "talk-to, man\n");
+		config.put("hotkeyablemenuswaps.hotkey1Swaps", "withdraw-all, shark\n");
 
-		hover(COPPER_ORE, "Use");
-		hover(DRAGON_DAGGER, "Wield");
-		assertEquals(List.of("No changes found"), rows());
+		registerPlugin("Region Menu Swaps", true);
+		config.put("regionmenuswaps.profiles",
+			"[{\"name\":\"TOA\",\"global\":false,\"regions\":[14160],\"swaps\":\"enter, entry\",\"shiftSwaps\":\"\",\"hides\":\"examine, *\",\"enabled\":true},"
+			+ "{\"name\":\"Disabled\",\"global\":true,\"regions\":[],\"swaps\":\"drop, *\",\"shiftSwaps\":\"\",\"hides\":\"\",\"enabled\":false}]");
 
-		// Shift changes the click for that moment only
-		when(client.isKeyPressed(KeyCode.KC_SHIFT)).thenReturn(true);
-		hover(DRAGON_DAGGER, "Drop");
-		when(client.isKeyPressed(KeyCode.KC_SHIFT)).thenReturn(false);
-		assertEquals(List.of("No changes found"), rows());
+		registerPlugin("Drop Lists", true);
+		config.put("drop-lists.paused", "false");
+		config.put("drop-lists.lists",
+			"[{\"name\":\"Mining\",\"itemIds\":[" + COPPER_ORE + "],\"enabled\":true},"
+			+ "{\"name\":\"Off\",\"itemIds\":[" + IRON_ORE + "],\"enabled\":false}]");
 
-		hover(DRAGON_DAGGER, "<col=ff9040>Sharpen");
-		assertEquals(List.of("Other plugins", "Dragon dagger: Wield -> Sharpen"), rows());
-
-		hover(IRON_ORE, "Drop");
-		assertEquals(List.of(
-			"Other plugins",
-			"Dragon dagger: Wield -> Sharpen",
-			"Iron ore: Use -> Drop"), rows());
-
-		// Reverting back removes the entry
-		hover(DRAGON_DAGGER, "Wield");
-		assertEquals(List.of("Other plugins", "Iron ore: Use -> Drop"), rows());
-
-		// PluginChanged forgets seen hover changes
-		plugin.onPluginChanged(new PluginChanged(mock(Plugin.class), false));
-		settle();
-		assertEquals(List.of("No changes found"), rows());
-	}
-
-	@Test
-	public void searchFiltersRowsAndPersistsAcrossUpdates() throws Exception
-	{
-		mockSwapperPlugin(true);
-		when(configManager.getConfigurationKeys("menuentryswapper.item_"))
-			.thenReturn(List.of("menuentryswapper.item_" + COPPER_ORE));
-		config.put("item_" + COPPER_ORE, "4");
+		registerPlugin("Ground Items", true);
+		config.put("grounditems.deprioritizeHiddenItems", "true");
+		config.put("grounditems.hiddenItems", "Bones, Ashes");
 
 		startPlugin();
 		openPanel();
-		hover(DRAGON_DAGGER, "Sharpen");
+
+		List<String> allByPlugin = rows();
+		assertTrue(allByPlugin.contains("Custom Menu Swaps"));
+		assertTrue(allByPlugin.contains("bloodveld*: -> attack"));
+		assertTrue(allByPlugin.contains("banker: Shift: -> bank"));
+		assertTrue(allByPlugin.contains("man: Hide talk-to"));
+		assertTrue(allByPlugin.contains("shark: Hotkey 1: -> withdraw-all"));
+
+		assertTrue(allByPlugin.contains("Drop Lists"));
+		assertTrue(allByPlugin.contains("Copper ore: Use -> Drop (Mining)"));
+		assertFalse(allByPlugin.contains("Iron ore: Use -> Drop (Off)"));
+
+		assertTrue(allByPlugin.contains("Ground Items"));
+		assertTrue(allByPlugin.contains("Bones: Ground · Deprioritize Take (Hidden items)"));
+		assertTrue(allByPlugin.contains("Ashes: Ground · Deprioritize Take (Hidden items)"));
+
+		assertTrue(allByPlugin.contains("Region Menu Swaps"));
+		assertTrue(allByPlugin.contains("entry: -> enter (TOA)"));
+		assertTrue(allByPlugin.contains("*: Hide examine (TOA)"));
+
+		// Filter By Plugin -> Drop Lists only
+		onEdt(() -> panel.selectPluginFilter("Drop Lists"));
+		assertEquals(List.of("Drop Lists", "Copper ore: Use -> Drop (Mining)"), rows());
+
+		// Switch to By Change tab and filter to All Hidden
+		onEdt(() ->
+		{
+			panel.selectTab(ViewCustomMenuSwapsPanel.ViewTab.BY_CHANGE);
+			panel.selectChangeFilter(ViewCustomMenuSwapsPanel.FILTER_ALL_HIDDEN);
+		});
+		List<String> hiddenRows = rows();
+		assertTrue(hiddenRows.contains("Hide: Examine"));
+		assertTrue(hiddenRows.contains("*: Hide examine (TOA) · Region Menu Swaps"));
+		assertTrue(hiddenRows.contains("Hide: Talk-to"));
+		assertTrue(hiddenRows.contains("man: Hide talk-to · Custom Menu Swaps"));
+		assertTrue(hiddenRows.contains("Deprioritize: Take"));
+		assertFalse(hiddenRows.stream().anyMatch(s -> s.contains("Copper ore")));
+
+		// Filter By Change -> specific action "swap:drop"
+		onEdt(() -> panel.selectChangeFilter("swap:drop"));
 		assertEquals(List.of(
-			"Menu Entry Swapper",
-			"Copper ore: Use -> Drop",
-			"Other plugins",
-			"Dragon dagger: Wield -> Sharpen"), rows());
+			"Swap -> Drop",
+			"Copper ore: Use -> Drop (Mining) · Drop Lists"), rows());
+	}
+
+	@Test
+	public void observesLiveSwapsHidesAndRenamesFromOtherPluginsAndDeduplicatesKnownRules() throws Exception
+	{
+		registerPlugin("Custom Menu Swaps", true);
+		config.put("hotkeyablemenuswaps.customHides", "talk-to, guard");
+
+		ViewCustomMenuSwapsPlugin plugin = startPlugin();
+		openPanel();
+
+		// Vanilla inventory item hover -> no change
+		hoverInventoryItem(COPPER_ORE, "Use", "Use");
+		assertEquals(List.of("Custom Menu Swaps", "guard: Hide talk-to"), rows());
+
+		// Native OSRS Shift-drop (preSort already has Drop at top) -> not flagged
+		when(client.isKeyPressed(KeyCode.KC_SHIFT)).thenReturn(true);
+		hoverInventoryItem(DRAGON_DAGGER, "Drop", "Drop");
+		when(client.isKeyPressed(KeyCode.KC_SHIFT)).thenReturn(false);
+		assertEquals(List.of("Custom Menu Swaps", "guard: Hide talk-to"), rows());
+
+		// Another plugin swaps Dragon dagger left-click to Sharpen
+		hoverInventoryItem(DRAGON_DAGGER, "Wield", "<col=ff9040>Sharpen");
+		assertTrue(rows().contains("Other plugins"));
+		assertTrue(rows().contains("Dragon dagger: Wield -> Sharpen (Observed)"));
+
+		// Another plugin hides "Pickpocket" on an NPC during PostMenuSort
+		MenuEntryAdded addedTalk = addedEntry("Talk-to", "Master Farmer", MenuAction.NPC_FIRST_OPTION, 50);
+		MenuEntryAdded addedPick = addedEntry("Pickpocket", "Master Farmer", MenuAction.NPC_THIRD_OPTION, 50);
+		MenuEntry keptTalk = entry("Talk-to", "Master Farmer", MenuAction.NPC_FIRST_OPTION, 50);
+		simulateMenuFrame(List.of(addedTalk, addedPick), new MenuEntry[]{keptTalk});
+		assertTrue(rows().contains("Master Farmer: NPC · Hide Pickpocket (Observed)"));
+
+		// Known Custom Menu Swaps hide ("talk-to, guard") is NOT duplicated under Other plugins
+		MenuEntryAdded guardTalk = addedEntry("Talk-to", "Guard", MenuAction.NPC_FIRST_OPTION, 99);
+		MenuEntryAdded guardAttack = addedEntry("Attack", "Guard", MenuAction.NPC_SECOND_OPTION, 99);
+		MenuEntry keptGuardAttack = entry("Attack", "Guard", MenuAction.NPC_SECOND_OPTION, 99);
+		simulateMenuFrame(List.of(guardTalk, guardAttack), new MenuEntry[]{keptGuardAttack});
+		assertFalse(rows().stream().anyMatch(s -> s.contains("Guard: NPC · Hide Talk-to")));
+
+		// MenuOpened hide (e.g. a plugin removing an entry on right-click open)
+		MenuEntry openTrade = entry("Trade", "Shopkeeper", MenuAction.NPC_THIRD_OPTION, 77);
+		MenuEntry openTalk = entry("Talk-to", "Shopkeeper", MenuAction.NPC_FIRST_OPTION, 77);
+		MenuOpened opened = new MenuOpened();
+		opened.setMenuEntries(new MenuEntry[]{openTrade, openTalk});
+		MenuChangeTracker tracker = injector.getInstance(MenuChangeTracker.class);
+		tracker.onMenuOpenedBefore(opened);
+		opened.setMenuEntries(new MenuEntry[]{openTalk});
+		tracker.onMenuOpenedAfter(opened);
+		settle();
+		assertTrue(rows().contains("Shopkeeper: NPC · Hide Trade (Observed)"));
+
+		// PluginChanged clears observed entries
+		plugin.onPluginChanged(new PluginChanged(mock(Plugin.class), false));
+		settle();
+		assertEquals(List.of("Custom Menu Swaps", "guard: Hide talk-to"), rows());
+	}
+
+	@Test
+	public void searchAndProfileResetWorkAcrossTabs() throws Exception
+	{
+		registerPlugin("Menu Entry Swapper", true);
+		disableAllDefaultMesBuiltIns();
+		configKeys.put("menuentryswapper.item_", List.of("menuentryswapper.item_" + COPPER_ORE));
+		config.put("menuentryswapper.item_" + COPPER_ORE, "4");
+
+		ViewCustomMenuSwapsPlugin plugin = startPlugin();
+		openPanel();
+		hoverInventoryItem(DRAGON_DAGGER, "Wield", "Sharpen");
 
 		onEdt(() -> searchField().setText(" DAGGER "));
-		assertEquals(List.of("Other plugins", "Dragon dagger: Wield -> Sharpen"), rows());
-
-		// Search persists when something changes
-		hover(IRON_ORE, "Drop");
-		assertEquals(List.of("Other plugins", "Dragon dagger: Wield -> Sharpen"), rows());
-
-		onEdt(() -> searchField().setText("nonexistent"));
-		assertEquals(List.of("Nothing found"), rows());
-
-		onEdt(() -> searchField().setText(""));
 		assertEquals(List.of(
-			"Menu Entry Swapper",
-			"Copper ore: Use -> Drop",
 			"Other plugins",
-			"Dragon dagger: Wield -> Sharpen",
-			"Iron ore: Use -> Drop"), rows());
+			"Dragon dagger: Wield -> Sharpen (Observed)"), rows());
+
+		// Switch to By Change tab with search still active
+		onEdt(() -> panel.selectTab(ViewCustomMenuSwapsPanel.ViewTab.BY_CHANGE));
+		assertEquals(List.of(
+			"Swap -> Sharpen",
+			"Dragon dagger: Wield -> Sharpen (Observed) · Other plugins"), rows());
+
+		// Profile change clears search and observed items
+		plugin.onProfileChanged(new ProfileChanged());
+		settle();
+		assertEquals("", searchField().getText());
+		assertEquals(List.of(
+			"Swap -> Drop",
+			"Copper ore: Use -> Drop · Menu Entry Swapper"), rows());
 	}
 
 	@Test
@@ -284,9 +448,8 @@ public class ViewCustomMenuSwapsTest
 		ViewCustomMenuSwapsPlugin plugin = startPlugin();
 		openPanel();
 
-		// Free worlds take away the options of members items
 		freeWorld = true;
-		hover(DRAGON_DAGGER, "Use");
+		hoverInventoryItem(DRAGON_DAGGER, "Use", "Use");
 		assertEquals(List.of("No changes found"), rows());
 
 		freeWorld = false;
@@ -295,32 +458,17 @@ public class ViewCustomMenuSwapsTest
 		plugin.onGameStateChanged(loggedIn);
 		settle();
 
-		hover(DRAGON_DAGGER, "Wield");
-		assertEquals(List.of("No changes found"), rows());
-	}
-
-	@Test
-	public void profileChangeResetsSearchAndSeenItems() throws Exception
-	{
-		ViewCustomMenuSwapsPlugin plugin = startPlugin();
-		openPanel();
-		hover(IRON_ORE, "Drop");
-		onEdt(() -> searchField().setText("iron"));
-		assertEquals(List.of("Other plugins", "Iron ore: Use -> Drop"), rows());
-
-		plugin.onProfileChanged(new ProfileChanged());
-		settle();
-		assertEquals("", searchField().getText());
+		hoverInventoryItem(DRAGON_DAGGER, "Wield", "Wield");
 		assertEquals(List.of("No changes found"), rows());
 	}
 
 	@Test
 	public void waitsForClientToStartBeforeLoadingItems() throws Exception
 	{
-		mockSwapperPlugin(true);
-		when(configManager.getConfigurationKeys("menuentryswapper.item_"))
-			.thenReturn(List.of("menuentryswapper.item_" + COPPER_ORE));
-		config.put("item_" + COPPER_ORE, "4");
+		registerPlugin("Menu Entry Swapper", true);
+		disableAllDefaultMesBuiltIns();
+		configKeys.put("menuentryswapper.item_", List.of("menuentryswapper.item_" + COPPER_ORE));
+		config.put("menuentryswapper.item_" + COPPER_ORE, "4");
 		when(client.getGameState()).thenReturn(GameState.STARTING);
 
 		startPlugin();
@@ -335,16 +483,17 @@ public class ViewCustomMenuSwapsTest
 	@Test
 	public void iconsAreOnlyLoadedWhenShown() throws Exception
 	{
-		mockSwapperPlugin(true);
+		registerPlugin("Menu Entry Swapper", true);
+		disableAllDefaultMesBuiltIns();
 		List<String> keys = new ArrayList<>();
 		for (int i = 0; i < 100; i++)
 		{
 			int id = 1000 + i;
 			itemNames.put(id, String.format("Item %03d", i));
 			keys.add("menuentryswapper.item_" + id);
-			config.put("item_" + id, "4");
+			config.put("menuentryswapper.item_" + id, "4");
 		}
-		when(configManager.getConfigurationKeys("menuentryswapper.item_")).thenReturn(keys);
+		configKeys.put("menuentryswapper.item_", keys);
 
 		startPlugin();
 		openPanel();
@@ -359,13 +508,117 @@ public class ViewCustomMenuSwapsTest
 		verify(itemManager, atMost(20)).getImage(anyInt());
 	}
 
-	private Plugin mockSwapperPlugin(boolean active)
+	@Test
+	public void resolvesPackedObjectSubopsWornSubopsUiWidgetOpsAndCaseMergedByChange() throws Exception
 	{
-		Plugin swapper = mock(Plugin.class);
-		when(swapper.getName()).thenReturn("Menu Entry Swapper");
-		when(pluginManager.getPlugins()).thenReturn(List.of(swapper));
-		when(pluginManager.isPluginActive(swapper)).thenReturn(active);
-		return swapper;
+		registerPlugin("Menu Entry Swapper", true);
+		disableAllDefaultMesBuiltIns();
+		registerPlugin("Custom Menu Swaps", true);
+
+		// Worn item subop hashCode (Ring of dueling -> Ferox Enclave via OC_ITEM_OP1_SUBOP1)
+		configKeys.put("menuentryswapper.wornitem_", List.of("menuentryswapper.wornitem_" + RING_OF_DUELING));
+		config.put("menuentryswapper.wornitem_" + RING_OF_DUELING, String.valueOf("Ferox Enclave".hashCode()));
+
+		// Packed object subop: opIdx = 0, subId = 1 -> ((1 + 1) << 8) | 0 = 512
+		EntityOps boothSubOps = mock(EntityOps.class);
+		when(boothSubOps.getOp(1)).thenReturn("Vault");
+		when(client.getObjectDefinition(BANK_BOOTH_OBJECT_ID).getOps().getSubOps(0)).thenReturn(boothSubOps);
+		configKeys.put("menuentryswapper.object_", List.of("menuentryswapper.object_" + BANK_BOOTH_OBJECT_ID));
+		config.put("menuentryswapper.object_" + BANK_BOOTH_OBJECT_ID, String.valueOf((2 << 8) | 0));
+
+		// UI swap on Bank items component (786444) for Copper ore -> op 5
+		int bankItemsComponent = InterfaceID.Bankmain.ITEMS;
+		configKeys.put("menuentryswapper.ui_", List.of("menuentryswapper.ui_" + bankItemsComponent + "_" + COPPER_ORE));
+		config.put("menuentryswapper.ui_" + bankItemsComponent + "_" + COPPER_ORE, "5");
+
+		// MES Drop + Custom Menu Swaps lowercase "drop" should merge under Swap -> Drop
+		configKeys.put("menuentryswapper.item_", List.of("menuentryswapper.item_" + IRON_ORE));
+		config.put("menuentryswapper.item_" + IRON_ORE, "4");
+		config.put("hotkeyablemenuswaps.customSwaps", "drop, willow logs");
+
+		startPlugin();
+		openPanel();
+
+		List<String> initial = rows();
+		assertTrue(initial.contains("Ring of dueling(8): Worn · Remove -> Ferox Enclave"));
+		assertTrue(initial.contains("Bank booth: Object · Bank -> Vault"));
+		assertTrue(initial.contains("Copper ore: Bank · -> Option 5"));
+
+		// Observing a bank widget menu entry teaches op 5 = "Withdraw-All"
+		Widget bankWidget = mock(Widget.class);
+		when(bankWidget.getId()).thenReturn(bankItemsComponent);
+		when(bankWidget.getItemId()).thenReturn(COPPER_ORE);
+		MenuEntry bankEntry = mock(MenuEntry.class);
+		when(bankEntry.getOption()).thenReturn("Withdraw-All");
+		when(bankEntry.getTarget()).thenReturn("Copper ore");
+		when(bankEntry.getType()).thenReturn(MenuAction.CC_OP);
+		when(bankEntry.getIdentifier()).thenReturn(5);
+		when(bankEntry.getWidget()).thenReturn(bankWidget);
+		simulateMenuFrame(List.of(new MenuEntryAdded(bankEntry)), new MenuEntry[]{bankEntry});
+		assertTrue(rows().contains("Copper ore: Bank · -> Withdraw-All"));
+
+		// By Change tab merges "Drop" and "drop" under one heading "Swap -> Drop"
+		onEdt(() ->
+		{
+			panel.selectTab(ViewCustomMenuSwapsPanel.ViewTab.BY_CHANGE);
+			panel.selectChangeFilter("swap:drop");
+		});
+		assertEquals(List.of(
+			"Swap -> Drop",
+			"Iron ore: Use -> Drop · Menu Entry Swapper",
+			"willow logs: -> drop · Custom Menu Swaps"), rows());
+	}
+
+	@Test
+	public void observesWalkHereSwapsRenamesAndIgnoresSubmenuMoves() throws Exception
+	{
+		startPlugin();
+		openPanel();
+
+		// Object swapped to Walk here
+		MenuEntryAdded portalEnter = addedEntry("Enter", "Portal", MenuAction.GAME_OBJECT_FIRST_OPTION, 100);
+		MenuEntry walkHere = entry("Walk here", "", MenuAction.WALK, 0);
+		MenuEntry deprioritizedEnter = entry("Enter", "Portal", MenuAction.GAME_OBJECT_FIRST_OPTION, 100);
+		simulateMenuFrame(List.of(portalEnter), new MenuEntry[]{deprioritizedEnter, walkHere});
+		assertTrue(rows().contains("Portal: Object · Enter -> Walk here (Observed)"));
+
+		// Entry renamed in place (same type + id, new option text)
+		MenuEntryAdded origTele = addedEntry("Rub", "Amulet of glory", MenuAction.CC_OP, 2);
+		MenuEntry renamedTele = entry("Edgeville", "Amulet of glory", MenuAction.CC_OP, 2);
+		simulateMenuFrame(List.of(origTele), new MenuEntry[]{renamedTele});
+		assertTrue(rows().contains("Amulet of glory: UI · Rename: Rub -> Edgeville (Observed)"));
+
+		// Entry moved into a submenu must NOT be flagged as hidden
+		MenuEntryAdded subTarget = addedEntry("Castle Wars", "Ring of dueling(8)", MenuAction.CC_OP, 3);
+		MenuEntry subEntry = entry("Castle Wars", "Ring of dueling(8)", MenuAction.CC_OP, 3);
+		Menu subMenu = mock(Menu.class);
+		when(subMenu.getMenuEntries()).thenReturn(new MenuEntry[]{subEntry});
+		MenuEntry parent = entry("Rub", "Ring of dueling(8)", MenuAction.CC_OP, 2);
+		when(parent.getSubMenu()).thenReturn(subMenu);
+		simulateMenuFrame(List.of(subTarget), new MenuEntry[]{parent});
+		assertFalse(rows().stream().anyMatch(s -> s.contains("Hide Castle Wars")));
+	}
+
+	private Plugin registerPlugin(String name, boolean active)
+	{
+		Plugin plugin = mock(Plugin.class);
+		when(plugin.getName()).thenReturn(name);
+		when(pluginManager.isPluginActive(plugin)).thenReturn(active);
+		plugins.add(plugin);
+		return plugin;
+	}
+
+	private void disableAllDefaultMesBuiltIns()
+	{
+		for (String key : List.of(
+			"swapBank", "swapExchange", "swapTravel", "swapTrade", "swapPay",
+			"swapAssignment", "swapAdmire", "swapBirdhouseEmpty", "swapChase",
+			"swapHelp", "swapQuick", "swapBoxTrap", "swapAbyssTeleport"))
+		{
+			config.put("menuentryswapper." + key, "false");
+		}
+		config.put("menuentryswapper.swapFairyRing", "OFF");
+		config.put("menuentryswapper.swapHomePortal", "ENTER");
 	}
 
 	private ViewCustomMenuSwapsPlugin startPlugin() throws Exception
@@ -387,20 +640,68 @@ public class ViewCustomMenuSwapsTest
 		settle();
 	}
 
-	private void hover(int itemId, String option) throws Exception
+	private void hoverInventoryItem(int itemId, String preSortOption, String finalOption) throws Exception
 	{
 		Widget widget = mock(Widget.class);
 		when(widget.getId()).thenReturn(InterfaceID.Inventory.ITEMS);
 		when(widget.getItemId()).thenReturn(itemId);
-		MenuEntry entry = mock(MenuEntry.class);
-		when(entry.getOption()).thenReturn(option);
-		when(entry.getType()).thenReturn(MenuAction.CC_OP);
-		when(entry.getWidget()).thenReturn(widget);
+
+		MenuEntry pre = mock(MenuEntry.class);
+		when(pre.getOption()).thenReturn(preSortOption);
+		when(pre.getTarget()).thenReturn(itemNames.getOrDefault(itemId, ""));
+		when(pre.getType()).thenReturn(MenuAction.CC_OP);
+		when(pre.getWidget()).thenReturn(widget);
+
+		MenuEntry fin = mock(MenuEntry.class);
+		when(fin.getOption()).thenReturn(finalOption);
+		when(fin.getTarget()).thenReturn(itemNames.getOrDefault(itemId, ""));
+		when(fin.getType()).thenReturn(MenuAction.CC_OP);
+		when(fin.getWidget()).thenReturn(widget);
+
 		Menu menu = mock(Menu.class);
-		when(menu.getMenuEntries()).thenReturn(new MenuEntry[]{mock(MenuEntry.class), entry});
 		when(client.getMenu()).thenReturn(menu);
-		injector.getInstance(LeftClickTracker.class).onPostMenuSort(new PostMenuSort());
+		MenuChangeTracker tracker = injector.getInstance(MenuChangeTracker.class);
+
+		when(menu.getMenuEntries()).thenReturn(new MenuEntry[]{mock(MenuEntry.class), pre});
+		tracker.onPostMenuSortBefore(new PostMenuSort());
+
+		when(menu.getMenuEntries()).thenReturn(new MenuEntry[]{mock(MenuEntry.class), fin});
+		tracker.onPostMenuSortAfter(new PostMenuSort());
 		settle();
+	}
+
+	private void simulateMenuFrame(List<MenuEntryAdded> added, MenuEntry[] finalEntries) throws Exception
+	{
+		Menu menu = mock(Menu.class);
+		when(client.getMenu()).thenReturn(menu);
+		MenuChangeTracker tracker = injector.getInstance(MenuChangeTracker.class);
+
+		MenuEntry[] pre = added.stream().map(MenuEntryAdded::getMenuEntry).toArray(MenuEntry[]::new);
+		when(menu.getMenuEntries()).thenReturn(pre);
+		for (MenuEntryAdded a : added)
+		{
+			tracker.onMenuEntryAdded(a);
+		}
+		tracker.onPostMenuSortBefore(new PostMenuSort());
+
+		when(menu.getMenuEntries()).thenReturn(finalEntries);
+		tracker.onPostMenuSortAfter(new PostMenuSort());
+		settle();
+	}
+
+	private static MenuEntryAdded addedEntry(String option, String target, MenuAction type, int id)
+	{
+		return new MenuEntryAdded(entry(option, target, type, id));
+	}
+
+	private static MenuEntry entry(String option, String target, MenuAction type, int id)
+	{
+		MenuEntry e = mock(MenuEntry.class);
+		when(e.getOption()).thenReturn(option);
+		when(e.getTarget()).thenReturn(target);
+		when(e.getType()).thenReturn(type);
+		when(e.getIdentifier()).thenReturn(id);
+		return e;
 	}
 
 	private JTextField searchField()
@@ -413,7 +714,7 @@ public class ViewCustomMenuSwapsTest
 		List<String> texts = new ArrayList<>();
 		onEdt(() ->
 		{
-			Container rowsPanel = find(panel, JPanel.class, p -> p.getLayout() instanceof DynamicGridLayout);
+			Container rowsPanel = findRowsPanel(panel);
 			for (Component row : rowsPanel.getComponents())
 			{
 				if (row instanceof JLabel)
@@ -427,6 +728,21 @@ public class ViewCustomMenuSwapsTest
 			}
 		});
 		return texts;
+	}
+
+	private static Container findRowsPanel(Container root)
+	{
+		List<JPanel> panels = new ArrayList<>();
+		find(root, JPanel.class, p ->
+		{
+			if (p.getLayout() instanceof DynamicGridLayout && p.getBackground() != null
+				&& p.getParent() != null && p.getParent().getLayout() instanceof java.awt.BorderLayout)
+			{
+				panels.add(p);
+			}
+			return false;
+		});
+		return panels.get(panels.size() - 1);
 	}
 
 	private void settle() throws Exception

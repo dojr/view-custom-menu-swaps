@@ -20,8 +20,8 @@ import net.runelite.client.util.ImageUtil;
 @Slf4j
 @PluginDescriptor(
 	name = "View Custom Menu Swaps",
-	description = "View custom left-click menu swaps on inventory items from Menu Entry Swapper and other plugins",
-	tags = {"menu", "swap", "swapper", "left-click", "inventory"}
+	description = "View right-click menu swaps and hides across all plugins, filterable by plugin or by change",
+	tags = {"menu", "swap", "swapper", "hide", "left-click", "shift-click", "right-click"}
 )
 public class ViewCustomMenuSwapsPlugin extends Plugin
 {
@@ -32,7 +32,7 @@ public class ViewCustomMenuSwapsPlugin extends Plugin
 	private EventBus eventBus;
 
 	@Inject
-	private LeftClickTracker leftClickTracker;
+	private MenuChangeTracker menuChangeTracker;
 
 	private ViewCustomMenuSwapsPanel panel;
 	private NavigationButton navButton;
@@ -40,10 +40,10 @@ public class ViewCustomMenuSwapsPlugin extends Plugin
 	@Override
 	protected void startUp()
 	{
-		eventBus.register(leftClickTracker);
+		eventBus.register(menuChangeTracker);
 
 		panel = injector.getInstance(ViewCustomMenuSwapsPanel.class);
-		leftClickTracker.setChangeListener(() -> SwingUtilities.invokeLater(panel::refreshIfActive));
+		menuChangeTracker.setChangeListener(() -> SwingUtilities.invokeLater(panel::refreshIfActive));
 
 		final BufferedImage icon = ImageUtil.loadImageResource(ViewCustomMenuSwapsPlugin.class, "icon.png");
 		navButton = NavigationButton.builder()
@@ -62,27 +62,26 @@ public class ViewCustomMenuSwapsPlugin extends Plugin
 	{
 		clientToolbar.removeNavigation(navButton);
 		navButton = null;
-		leftClickTracker.setChangeListener(() -> {});
+		menuChangeTracker.setChangeListener(() -> {});
 		panel = null;
-		leftClickTracker.clear();
-		eventBus.unregister(leftClickTracker);
+		menuChangeTracker.clear();
+		eventBus.unregister(menuChangeTracker);
 		log.debug("View Custom Menu Swaps stopped");
 	}
 
 	@Subscribe
 	public void onProfileChanged(ProfileChanged event)
 	{
-		leftClickTracker.clear();
+		menuChangeTracker.clear();
 		SwingUtilities.invokeLater(panel::reset);
 	}
 
 	@Subscribe
 	public void onConfigChanged(ConfigChanged event)
 	{
-		if (LeftClickTracker.SWAPPER_CONFIG_GROUP.equals(event.getGroup())
-			&& LeftClickTracker.isRelevantSwapperKey(event.getKey()))
+		if (ConfigMenuChangeCollector.isTrackedConfigGroup(event.getGroup()))
 		{
-			leftClickTracker.invalidateSwapperConfig();
+			menuChangeTracker.invalidateConfig();
 			SwingUtilities.invokeLater(panel::refreshIfActive);
 		}
 	}
@@ -90,7 +89,7 @@ public class ViewCustomMenuSwapsPlugin extends Plugin
 	@Subscribe
 	public void onPluginChanged(PluginChanged event)
 	{
-		leftClickTracker.clear();
+		menuChangeTracker.clear();
 		SwingUtilities.invokeLater(panel::refreshIfActive);
 	}
 
@@ -100,7 +99,7 @@ public class ViewCustomMenuSwapsPlugin extends Plugin
 		// Members items lose their options on free worlds
 		if (event.getGameState() == GameState.LOGGED_IN)
 		{
-			leftClickTracker.clearItems();
+			menuChangeTracker.clearItemDefinitions();
 			SwingUtilities.invokeLater(panel::refreshIfActive);
 		}
 	}
