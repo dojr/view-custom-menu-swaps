@@ -1,6 +1,6 @@
 # View Custom Menu Swaps
 
-A RuneLite plugin that shows every right-click menu modified by your plugins — including left-click swaps, shift-click swaps, hotkey swaps, hidden entries, deprioritized entries, and renamed options — in a searchable sidebar panel.
+A RuneLite plugin that shows every right-click menu modified by your plugins (left-click swaps, shift-click swaps, hotkey swaps, hidden entries, deprioritized entries, and renamed options) in a searchable sidebar panel.
 
 ## Features
 
@@ -27,4 +27,4 @@ To log into the development client with a Jagex Account, follow the [Using Jagex
 
 ## License
 
-BSD 2-Clause License — see [LICENSE](LICENSE).
+BSD 2-Clause License - see [LICENSE](LICENSE).

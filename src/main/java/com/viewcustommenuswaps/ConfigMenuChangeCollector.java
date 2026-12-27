@@ -3,7 +3,6 @@ package com.viewcustommenuswaps;
 import com.google.gson.Gson;
 import com.google.gson.JsonSyntaxException;
 import com.google.gson.reflect.TypeToken;
-import java.lang.reflect.Type;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -70,9 +69,6 @@ class ConfigMenuChangeCollector
 		GROUP_DROP_LISTS,
 		GROUP_GROUND_ITEMS
 	);
-
-	private static final Type DROP_LISTS_TYPE = new TypeToken<List<DropListRecord>>() {}.getType();
-	private static final Type REGION_PROFILES_TYPE = new TypeToken<List<RegionProfileRecord>>() {}.getType();
 
 	@Data
 	private static class DropListRecord
@@ -218,22 +214,34 @@ class ConfigMenuChangeCollector
 	@Inject
 	private Gson gson;
 
-	// Cache of widget (componentId -> (opId -> optionText)) observed while interfaces are open
-	private final Map<Long, String> observedWidgetOps = new HashMap<>();
+	// Option names of configured UI swaps, observed while interfaces are open. Keyed by swap config suffix and op.
+	private final Map<String, String> observedWidgetOps = new HashMap<>();
 
 	static boolean isTrackedConfigGroup(String group)
 	{
 		return group != null && TRACKED_GROUPS.contains(group);
 	}
 
-	void recordWidgetOp(int componentId, int opId, String option)
+	/**
+	 * Remembers the option name of a widget op that a saved Menu Entry Swapper UI swap points to.
+	 *
+	 * @return whether this taught us a new name, meaning collected changes are out of date
+	 */
+	boolean recordWidgetOp(int componentId, int itemId, int opId, String option)
 	{
-		if (componentId <= 0 || opId <= 0 || option == null || option.isEmpty())
+		String suffix = uiSwapSuffix(componentId, itemId);
+		String op = String.valueOf(opId);
+		if (!op.equals(configManager.getConfiguration(GROUP_MES, "ui_" + suffix))
+			&& !op.equals(configManager.getConfiguration(GROUP_MES, "ui_shift_" + suffix)))
 		{
-			return;
+			return false;
 		}
-		long key = (((long) componentId) << 32) | (opId & 0xFFFFFFFFL);
-		observedWidgetOps.put(key, option);
+		return !option.equals(observedWidgetOps.put(suffix + ":" + op, option));
+	}
+
+	private static String uiSwapSuffix(int componentId, int itemId)
+	{
+		return itemId >= 0 ? componentId + "_" + ItemVariationMapping.map(itemId) : String.valueOf(componentId);
 	}
 
 	void clearWidgetOps()
@@ -375,10 +383,7 @@ class ConfigMenuChangeCollector
 
 	boolean hasMesUiSwap(int componentId, int itemId, boolean shift)
 	{
-		String prefix = shift ? "ui_shift_" : "ui_";
-		String key = itemId >= 0
-			? prefix + componentId + "_" + ItemVariationMapping.map(itemId)
-			: prefix + componentId;
+		String key = (shift ? "ui_shift_" : "ui_") + uiSwapSuffix(componentId, itemId);
 		String cfg = configManager.getConfiguration(GROUP_MES, key);
 		return cfg != null && !cfg.isEmpty();
 	}
@@ -659,7 +664,7 @@ class ConfigMenuChangeCollector
 				target = resolveWidgetTargetName(componentId, interfaceName);
 			}
 
-			String option = resolveWidgetOp(componentId, opId);
+			String option = resolveWidgetOp(componentId, suffix, opId);
 			out.add(new MenuChange(
 				PLUGIN_MES,
 				changeType,
@@ -691,6 +696,11 @@ class ConfigMenuChangeCollector
 			out.add(new MenuChange(PLUGIN_MES, MenuChange.ChangeType.SHIFT_CLICK_SWAP, MenuChange.TargetKind.NPC,
 				-1, "NPCs", null, WALK_HERE, "Built-in"));
 		}
+		if (getBoolConfig(GROUP_MES, "swapGEAbort", false))
+		{
+			out.add(new MenuChange(PLUGIN_MES, MenuChange.ChangeType.SHIFT_CLICK_SWAP, MenuChange.TargetKind.UI,
+				-1, "Grand Exchange offers", "View offer", "Abort offer", "Built-in"));
+		}
 		if (getBoolConfig(GROUP_MES, "groundItemShiftClickWalkHere", false))
 		{
 			out.add(new MenuChange(PLUGIN_MES, MenuChange.ChangeType.SHIFT_CLICK_SWAP, MenuChange.TargetKind.GROUND_ITEM,
@@ -698,7 +708,7 @@ class ConfigMenuChangeCollector
 		}
 
 		// Explicit opt-in / non-default built-in swaps (only include when active & actually changing default behavior)
-		addBuiltInBoolSwap(out, textRules, "swapBank", true, MenuChange.TargetKind.NPC, "Bankers", "Talk-to", "Bank", "*bank*");
+		addBuiltInBoolSwap(out, textRules, "swapBanker", true, MenuChange.TargetKind.NPC, "Bankers", "Talk-to", "Bank", "*bank*");
 		addBuiltInBoolSwap(out, textRules, "swapExchange", true, MenuChange.TargetKind.NPC, "Grand Exchange Clerks", "Talk-to", "Exchange", "*clerk*");
 		addBuiltInBoolSwap(out, textRules, "swapTravel", true, MenuChange.TargetKind.NPC, "Travel NPCs", "Talk-to", "Travel", null);
 		addBuiltInBoolSwap(out, textRules, "swapTrade", true, MenuChange.TargetKind.NPC, "Shopkeepers", "Talk-to", "Trade", null);
@@ -717,14 +727,13 @@ class ConfigMenuChangeCollector
 		addBuiltInBoolSwap(out, textRules, "swapHarpoon", false, MenuChange.TargetKind.NPC, "Fishing spots", "Cage", "Harpoon", "*fishing spot*");
 		addBuiltInBoolSwap(out, textRules, "swapBait", false, MenuChange.TargetKind.NPC, "Fishing spots", "Lure", "Bait", "*fishing spot*");
 		addBuiltInBoolSwap(out, textRules, "swapJewelleryBox", false, MenuChange.TargetKind.OBJECT, "Jewellery box", "Teleport Menu", "Previous destination", "*jewellery box*");
-		addBuiltInBoolSwap(out, textRules, "swapPortalNexus", false, MenuChange.TargetKind.OBJECT, "Portal Nexus", "Teleport Menu", "Teleport", "*portal nexus*");
-		addBuiltInBoolSwap(out, textRules, "swapPrivate", false, MenuChange.TargetKind.OBJECT, "Boss instances", "Enter", "Private", null);
+		addBuiltInBoolSwap(out, textRules, "swapPortalNexus", false, MenuChange.TargetKind.OBJECT, "Portal Nexus", null, "Teleport Menu", "*portal nexus*");
+		addBuiltInBoolSwap(out, textRules, "swapPrivate", false, MenuChange.TargetKind.OBJECT, "Boss instances", "Shared", "Private", null);
 		addBuiltInBoolSwap(out, textRules, "swapPick", false, MenuChange.TargetKind.OBJECT, "Pickable plants", "Pick", "Pick-lots", null);
 		addBuiltInBoolSwap(out, textRules, "swapTeleportItem", false, MenuChange.TargetKind.ITEM, "Teleport items", "Wear", "Rub", null);
 		addBuiltInBoolSwap(out, textRules, "swapTeleToPoh", false, MenuChange.TargetKind.ITEM, "Construction / Max cape", "Wear", "Tele to POH", "*cape*");
-		addBuiltInBoolSwap(out, textRules, "swapGEAbort", false, MenuChange.TargetKind.UI, "Grand Exchange offers", "View offer", "Abort offer", null);
 		addBuiltInBoolSwap(out, textRules, "swapEssenceMineTeleport", false, MenuChange.TargetKind.NPC, "Essence mine wizards", "Talk-to", "Teleport", null);
-		addBuiltInBoolSwap(out, textRules, "swapTan", false, MenuChange.TargetKind.NPC, "Tanners", "Talk-to", "Trade", "*ellis*");
+		addBuiltInBoolSwap(out, textRules, "swapTan", false, MenuChange.TargetKind.UI, "Tanning", "Tan 1", "Tan All", null);
 		addBuiltInBoolSwap(out, textRules, "swapDepositItems", false, MenuChange.TargetKind.NPC, "Peer the Seer", "Talk-to", "Deposit-items", "*peer the seer*");
 		addBuiltInBoolSwap(out, textRules, "swapTemporossLeave", false, MenuChange.TargetKind.NPC, "Tempoross ferrymen", "Talk-to", "Leave", null);
 
@@ -757,9 +766,9 @@ class ConfigMenuChangeCollector
 			MenuChange.TargetKind.UI, "Bank items", null, formatBankMode(getStringConfig(GROUP_MES, "bankWithdrawShiftClick", "OFF")));
 		addEnumSwap(out, "bankDepositShiftClick", "OFF", MenuChange.ChangeType.SHIFT_CLICK_SWAP,
 			MenuChange.TargetKind.UI, "Bank inventory", null, formatBankMode(getStringConfig(GROUP_MES, "bankDepositShiftClick", "OFF")));
-		addEnumSwap(out, "shopBuy", "OFF", MenuChange.ChangeType.LEFT_CLICK_SWAP,
+		addEnumSwap(out, "shopBuy", "OFF", MenuChange.ChangeType.SHIFT_CLICK_SWAP,
 			MenuChange.TargetKind.UI, "Shop items", "Value", formatShopMode(getStringConfig(GROUP_MES, "shopBuy", "OFF")));
-		addEnumSwap(out, "shopSell", "OFF", MenuChange.ChangeType.LEFT_CLICK_SWAP,
+		addEnumSwap(out, "shopSell", "OFF", MenuChange.ChangeType.SHIFT_CLICK_SWAP,
 			MenuChange.TargetKind.UI, "Shop inventory", "Value", formatShopMode(getStringConfig(GROUP_MES, "shopSell", "OFF")));
 		addEnumSwap(out, "swapGEItemCollect", "DEFAULT", MenuChange.ChangeType.LEFT_CLICK_SWAP,
 			MenuChange.TargetKind.UI, "GE collect slots", null, formatEnumLabel(getStringConfig(GROUP_MES, "swapGEItemCollect", "DEFAULT")));
@@ -767,16 +776,16 @@ class ConfigMenuChangeCollector
 			MenuChange.TargetKind.OBJECT, "Staircases / Ladders", "Climb", formatEnumLabel(getStringConfig(GROUP_MES, "swapStairsLeftClick", "CLIMB")));
 		addEnumSwap(out, "swapStairsShiftClick", "CLIMB", MenuChange.ChangeType.SHIFT_CLICK_SWAP,
 			MenuChange.TargetKind.OBJECT, "Staircases / Ladders", "Climb", formatEnumLabel(getStringConfig(GROUP_MES, "swapStairsShiftClick", "CLIMB")));
-		addEnumSwap(out, "swapKaramjaGlovesMode", "WEAR", MenuChange.ChangeType.LEFT_CLICK_SWAP,
-			MenuChange.TargetKind.ITEM, "Karamja gloves", "Wear", formatEnumLabel(getStringConfig(GROUP_MES, "swapKaramjaGlovesMode", "WEAR")));
-		addEnumSwap(out, "swapArdougneCloakMode", "WEAR", MenuChange.ChangeType.LEFT_CLICK_SWAP,
-			MenuChange.TargetKind.ITEM, "Ardougne cloak", "Wear", formatEnumLabel(getStringConfig(GROUP_MES, "swapArdougneCloakMode", "WEAR")));
-		addEnumSwap(out, "swapRadasBlessingMode", "EQUIP", MenuChange.ChangeType.LEFT_CLICK_SWAP,
-			MenuChange.TargetKind.ITEM, "Rada's blessing", "Equip", formatEnumLabel(getStringConfig(GROUP_MES, "swapRadasBlessingMode", "EQUIP")));
-		addEnumSwap(out, "swapMorytaniaLegsMode", "WEAR", MenuChange.ChangeType.LEFT_CLICK_SWAP,
-			MenuChange.TargetKind.ITEM, "Morytania legs", "Wear", formatEnumLabel(getStringConfig(GROUP_MES, "swapMorytaniaLegsMode", "WEAR")));
-		addEnumSwap(out, "swapDesertAmuletMode", "WEAR", MenuChange.ChangeType.LEFT_CLICK_SWAP,
-			MenuChange.TargetKind.ITEM, "Desert amulet", "Wear", formatEnumLabel(getStringConfig(GROUP_MES, "swapDesertAmuletMode", "WEAR")));
+		addEnumSwap(out, "swapKaramjaGloves", "WEAR", MenuChange.ChangeType.LEFT_CLICK_SWAP,
+			MenuChange.TargetKind.ITEM, "Karamja gloves", "Wear", formatEnumLabel(getStringConfig(GROUP_MES, "swapKaramjaGloves", "WEAR")));
+		addEnumSwap(out, "swapArdougneCloak", "WEAR", MenuChange.ChangeType.LEFT_CLICK_SWAP,
+			MenuChange.TargetKind.ITEM, "Ardougne cloak", "Wear", mapArdougneCloak(getStringConfig(GROUP_MES, "swapArdougneCloak", "WEAR")));
+		addEnumSwap(out, "swapRadasBlessing", "EQUIP", MenuChange.ChangeType.LEFT_CLICK_SWAP,
+			MenuChange.TargetKind.ITEM, "Rada's blessing", "Equip", formatEnumLabel(getStringConfig(GROUP_MES, "swapRadasBlessing", "EQUIP")));
+		addEnumSwap(out, "swapMorytaniaLegs", "WEAR", MenuChange.ChangeType.LEFT_CLICK_SWAP,
+			MenuChange.TargetKind.ITEM, "Morytania legs", "Wear", mapMorytaniaLegs(getStringConfig(GROUP_MES, "swapMorytaniaLegs", "WEAR")));
+		addEnumSwap(out, "swapDesertAmulet", "WEAR", MenuChange.ChangeType.LEFT_CLICK_SWAP,
+			MenuChange.TargetKind.ITEM, "Desert amulet", "Wear", formatEnumLabel(getStringConfig(GROUP_MES, "swapDesertAmulet", "WEAR")));
 	}
 
 	private void addBuiltInBoolSwap(
@@ -871,7 +880,7 @@ class ConfigMenuChangeCollector
 		List<RegionProfileRecord> profiles;
 		try
 		{
-			profiles = gson.fromJson(json, REGION_PROFILES_TYPE);
+			profiles = gson.fromJson(json, new TypeToken<List<RegionProfileRecord>>() {}.getType());
 		}
 		catch (JsonSyntaxException ex)
 		{
@@ -914,7 +923,7 @@ class ConfigMenuChangeCollector
 		List<DropListRecord> lists;
 		try
 		{
-			lists = gson.fromJson(json, DROP_LISTS_TYPE);
+			lists = gson.fromJson(json, new TypeToken<List<DropListRecord>>() {}.getType());
 		}
 		catch (JsonSyntaxException ex)
 		{
@@ -1218,7 +1227,7 @@ class ConfigMenuChangeCollector
 		return null;
 	}
 
-	private String resolveWidgetOp(int componentId, int opId)
+	private String resolveWidgetOp(int componentId, String suffix, int opId)
 	{
 		Widget widget = client.getWidget(componentId);
 		if (widget != null)
@@ -1233,8 +1242,7 @@ class ConfigMenuChangeCollector
 				}
 			}
 		}
-		long key = (((long) componentId) << 32) | (opId & 0xFFFFFFFFL);
-		String observed = observedWidgetOps.get(key);
+		String observed = observedWidgetOps.get(suffix + ":" + opId);
 		if (observed != null && !observed.isEmpty())
 		{
 			return observed;
@@ -1392,8 +1400,34 @@ class ConfigMenuChangeCollector
 				return "Home";
 			case "BUILD_MODE":
 				return "Build mode";
-			case "FRIEND_HOUSE":
+			case "FRIENDS_HOUSE":
 				return "Friend's house";
+			default:
+				return formatEnumLabel(mode);
+		}
+	}
+
+	private static String mapArdougneCloak(String mode)
+	{
+		switch (mode)
+		{
+			case "MONASTERY":
+				return "Monastery teleport";
+			case "FARM":
+				return "Farm teleport";
+			default:
+				return formatEnumLabel(mode);
+		}
+	}
+
+	private static String mapMorytaniaLegs(String mode)
+	{
+		switch (mode)
+		{
+			case "ECTOFUNTUS":
+				return "Ecto teleport";
+			case "BURGH_DE_ROTT":
+				return "Burgh teleport";
 			default:
 				return formatEnumLabel(mode);
 		}

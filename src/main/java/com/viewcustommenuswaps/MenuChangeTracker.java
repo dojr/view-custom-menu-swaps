@@ -23,6 +23,7 @@ import net.runelite.api.MenuEntry;
 import net.runelite.api.NPC;
 import net.runelite.api.NPCComposition;
 import net.runelite.api.ObjectComposition;
+import net.runelite.api.WorldType;
 import net.runelite.api.events.MenuEntryAdded;
 import net.runelite.api.events.MenuOpened;
 import net.runelite.api.events.PostMenuSort;
@@ -46,8 +47,13 @@ class MenuChangeTracker
 {
 	private static final String WALK_HERE = "Walk here";
 	private static final String CANCEL = "Cancel";
+	private static final String ALL_PLAYERS = "Players";
 	private static final int MAX_TRACKED_FRAME_ENTRIES = 256;
 
+	/**
+	 * An entry as it was before other plugins touched it. This is created for every entry on every client
+	 * tick, so the more expensive lookups wait until something asks for them.
+	 */
 	private static final class EntrySnapshot
 	{
 		final String rawOption;
@@ -56,33 +62,58 @@ class MenuChangeTracker
 		final int identifier;
 		final int param0;
 		final int param1;
-		final int itemId;
-		final int widgetId;
-		final int npcCompositionId;
 		final boolean deprioritized;
+		private final MenuEntry entry;
+		private boolean widgetResolved;
+		private int widgetId = -1;
+		private int itemId = -1;
 
 		EntrySnapshot(MenuEntry entry)
 		{
-			this.rawOption = entry.getOption() != null ? entry.getOption() : "";
-			this.rawTarget = entry.getTarget() != null ? entry.getTarget() : "";
+			this.entry = entry;
+			String option = entry.getOption();
+			String target = entry.getTarget();
+			this.rawOption = option != null ? option : "";
+			this.rawTarget = target != null ? target : "";
 			this.type = entry.getType();
 			this.identifier = entry.getIdentifier();
 			this.param0 = entry.getParam0();
 			this.param1 = entry.getParam1();
-			Widget w = entry.getWidget();
-			this.widgetId = w != null ? w.getId() : -1;
-			this.itemId = resolveEntryItemId(entry, w);
-			NPC npc = entry.getNpc();
-			if (npc != null)
-			{
-				NPCComposition comp = npc.getTransformedComposition();
-				this.npcCompositionId = comp != null ? comp.getId() : npc.getId();
-			}
-			else
-			{
-				this.npcCompositionId = -1;
-			}
 			this.deprioritized = entry.isDeprioritized();
+		}
+
+		int getWidgetId()
+		{
+			resolveWidget();
+			return widgetId;
+		}
+
+		int getItemId()
+		{
+			resolveWidget();
+			return itemId;
+		}
+
+		int getNpcCompositionId()
+		{
+			NPC npc = entry.getNpc();
+			if (npc == null)
+			{
+				return -1;
+			}
+			NPCComposition comp = npc.getTransformedComposition();
+			return comp != null ? comp.getId() : npc.getId();
+		}
+
+		private void resolveWidget()
+		{
+			if (!widgetResolved)
+			{
+				widgetResolved = true;
+				Widget w = entry.getWidget();
+				widgetId = w != null ? w.getId() : -1;
+				itemId = resolveEntryItemId(entry, w);
+			}
 		}
 
 		boolean matchesIdentity(MenuEntry other)
@@ -128,14 +159,15 @@ class MenuChangeTracker
 
 	// Client-thread-only caches
 	private final List<EntrySnapshot> frameAdded = new ArrayList<>();
-	private final List<EntrySnapshot> preSortEntries = new ArrayList<>();
 	private final List<EntrySnapshot> preOpenedEntries = new ArrayList<>();
 	private final Map<String, MenuChange> observedChanges = new LinkedHashMap<>();
 	private final Map<Integer, ItemMeta> itemMetaCache = new HashMap<>();
 	private final List<EventBus.Subscriber> subscriptions = new ArrayList<>();
 
 	private ConfigMenuChangeCollector.Snapshot cachedConfigSnapshot;
+	private EntrySnapshot preSortTop;
 	private long lastHoverFingerprint = Long.MIN_VALUE;
+	private Boolean lastMembersWorld;
 
 	void register(EventBus eventBus)
 	{
@@ -158,15 +190,34 @@ class MenuChangeTracker
 
 	void invalidateConfig()
 	{
-		clientThread.invoke(() -> cachedConfigSnapshot = null);
+		clientThread.invoke(() ->
+		{
+			cachedConfigSnapshot = null;
+			lastHoverFingerprint = Long.MIN_VALUE;
+			// These cover many players at once, so they can only be rechecked by observing them again
+			observedChanges.values().removeIf(c -> c.getTargetKind() == MenuChange.TargetKind.PLAYER);
+		});
 	}
 
-	/** Must be called on the client thread when item definitions may have changed (e.g. world type). */
-	void clearItemDefinitions()
+	/**
+	 * Drops cached item definitions if the player moved between members and free worlds, as members items lose
+	 * their options on free worlds. LOGGED_IN also fires after every area load, where nothing has changed.
+	 * Must be called on the client thread.
+	 *
+	 * @return whether the cached definitions were dropped
+	 */
+	boolean onLoggedIn()
 	{
+		boolean membersWorld = client.getWorldType().contains(WorldType.MEMBERS);
+		if (lastMembersWorld != null && lastMembersWorld == membersWorld)
+		{
+			return false;
+		}
+		lastMembersWorld = membersWorld;
 		lastHoverFingerprint = Long.MIN_VALUE;
 		itemMetaCache.clear();
 		cachedConfigSnapshot = null;
+		return true;
 	}
 
 	/** Clears all cached config snapshots and observed changes. Safe to call from any thread. */
@@ -175,7 +226,7 @@ class MenuChangeTracker
 		clientThread.invoke(() ->
 		{
 			frameAdded.clear();
-			preSortEntries.clear();
+			preSortTop = null;
 			preOpenedEntries.clear();
 			itemMetaCache.clear();
 			configCollector.clearWidgetOps();
@@ -201,26 +252,22 @@ class MenuChangeTracker
 		{
 			return;
 		}
-		Menu menu = client.getMenu();
-		if (menu != null)
-		{
-			MenuEntry[] current = menu.getMenuEntries();
-			if (current != null && current.length <= 2 && frameAdded.size() > 1)
-			{
-				frameAdded.clear();
-			}
-		}
 		if (frameAdded.size() < MAX_TRACKED_FRAME_ENTRIES)
 		{
 			frameAdded.add(new EntrySnapshot(entry));
 		}
 	}
 
-	// Snapshot the sorted menu before any plugin's PostMenuSort runs
+	// Remember the top of the sorted menu before any plugin's PostMenuSort runs
 	void onPostMenuSortBefore(PostMenuSort event)
 	{
-		preSortEntries.clear();
+		preSortTop = null;
 		if (client.isMenuOpen() || client.isWidgetSelected())
+		{
+			return;
+		}
+		// Only needed to recognise the game's own Shift-drop, or if no entries were captured as they were added
+		if (!frameAdded.isEmpty() && !client.isKeyPressed(KeyCode.KC_SHIFT))
 		{
 			return;
 		}
@@ -230,16 +277,9 @@ class MenuChangeTracker
 			return;
 		}
 		MenuEntry[] entries = menu.getMenuEntries();
-		if (entries == null)
+		if (entries != null && entries.length > 0 && entries[entries.length - 1] != null)
 		{
-			return;
-		}
-		for (MenuEntry entry : entries)
-		{
-			if (entry != null)
-			{
-				preSortEntries.add(new EntrySnapshot(entry));
-			}
+			preSortTop = new EntrySnapshot(entries[entries.length - 1]);
 		}
 	}
 
@@ -264,8 +304,7 @@ class MenuChangeTracker
 			}
 
 			boolean shift = client.isKeyPressed(KeyCode.KC_SHIFT);
-			MenuEntry top = finalEntries[finalEntries.length - 1];
-			long fingerprint = computeFingerprint(shift, finalEntries.length, top, frameAdded.size());
+			long fingerprint = computeFingerprint(shift, frameAdded, finalEntries);
 			if (fingerprint == lastHoverFingerprint)
 			{
 				return;
@@ -287,13 +326,15 @@ class MenuChangeTracker
 		finally
 		{
 			frameAdded.clear();
-			preSortEntries.clear();
+			preSortTop = null;
 		}
 	}
 
 	void onMenuOpenedBefore(MenuOpened event)
 	{
 		preOpenedEntries.clear();
+		// The menu stops being sorted while it is open, so don't carry these over to when it closes
+		frameAdded.clear();
 		MenuEntry[] entries = event.getMenuEntries();
 		if (entries == null)
 		{
@@ -401,6 +442,10 @@ class MenuChangeTracker
 
 	private boolean learnWidgetOps(MenuEntry[] entries)
 	{
+		if (!getConfigSnapshot().mesActive)
+		{
+			return false;
+		}
 		boolean learnedNew = false;
 		for (MenuEntry entry : entries)
 		{
@@ -423,15 +468,11 @@ class MenuChangeTracker
 			{
 				int opId = entry.getIdentifier();
 				String opt = stripTags(entry.getOption());
-				if (opId > 0 && !opt.isEmpty())
+				if (opId > 0 && !opt.isEmpty()
+					&& configCollector.recordWidgetOp(widget.getId(), widget.getItemId(), opId, opt))
 				{
-					configCollector.recordWidgetOp(widget.getId(), opId, opt);
-					if (cachedConfigSnapshot != null && cachedConfigSnapshot.mesActive
-						&& configCollector.hasMesUiSwap(widget.getId(), widget.getItemId(), false))
-					{
-						cachedConfigSnapshot = null;
-						learnedNew = true;
-					}
+					cachedConfigSnapshot = null;
+					learnedNew = true;
 				}
 			}
 		}
@@ -472,7 +513,7 @@ class MenuChangeTracker
 			return false;
 		}
 
-		MenuChange.TargetKind kind = classifyTargetKind(vanillaTop.type, vanillaTop.widgetId);
+		MenuChange.TargetKind kind = classifyTargetKind(vanillaTop.type, vanillaTop.getWidgetId());
 		if (kind == null)
 		{
 			return false;
@@ -487,7 +528,10 @@ class MenuChangeTracker
 		MenuChange.ChangeType changeType = shift
 			? MenuChange.ChangeType.SHIFT_CLICK_SWAP
 			: MenuChange.ChangeType.LEFT_CLICK_SWAP;
-		String obsKey = swapKey(kind, targetName, changeType);
+		// Different players can be swapped differently, so they are only told apart by the swap itself
+		String obsKey = kind == MenuChange.TargetKind.PLAYER
+			? swapKey(kind, vanillaOption + "->" + finalOption, changeType)
+			: swapKey(kind, targetName, changeType);
 
 		if (finalOption.equalsIgnoreCase(vanillaOption))
 		{
@@ -508,15 +552,15 @@ class MenuChangeTracker
 		ConfigMenuChangeCollector.Snapshot snapshot = getConfigSnapshot();
 		if (isGeneralSwapExplained(vanillaTop, kind, targetName, finalOption, shift, snapshot))
 		{
-			return observedChanges.remove(obsKey) != null;
+			return forget(kind, obsKey);
 		}
 
 		MenuChange change = new MenuChange(
 			ConfigMenuChangeCollector.PLUGIN_OTHER,
 			changeType,
 			kind,
-			vanillaTop.itemId,
-			targetName,
+			vanillaTop.getItemId(),
+			displayTarget(kind, targetName),
 			vanillaOption,
 			finalOption,
 			"Observed"
@@ -535,15 +579,14 @@ class MenuChangeTracker
 		String obsKey = swapKey(MenuChange.TargetKind.ITEM, String.valueOf(itemId), changeType);
 
 		// When holding Shift, OSRS itself can swap to Shift-drop before plugins run.
-		// If preSortEntries already had finalOption at the top, no plugin changed it.
+		// If preSortTop already had finalOption, no plugin changed it.
 		if (shift)
 		{
-			if (preSortEntries.isEmpty())
+			if (preSortTop == null)
 			{
 				return false;
 			}
-			EntrySnapshot preTop = preSortEntries.get(preSortEntries.size() - 1);
-			String preTopOption = stripTags(preTop.rawOption);
+			String preTopOption = stripTags(preSortTop.rawOption);
 			if (finalOption.equalsIgnoreCase(preTopOption))
 			{
 				return observedChanges.remove(obsKey) != null;
@@ -592,7 +635,7 @@ class MenuChangeTracker
 			{
 				continue;
 			}
-			MenuChange.TargetKind kind = classifyTargetKind(ve.type, ve.widgetId);
+			MenuChange.TargetKind kind = classifyTargetKind(ve.type, ve.getWidgetId());
 			if (kind == null)
 			{
 				continue;
@@ -603,14 +646,15 @@ class MenuChangeTracker
 				continue;
 			}
 
-			String hideObsKey = hideKey(kind, targetName, vanillaOption);
-			String renameObsKey = renameKey(kind, targetName, vanillaOption);
+			String displayTarget = displayTarget(kind, targetName);
+			String hideObsKey = hideKey(kind, displayTarget, vanillaOption);
+			String renameObsKey = renameKey(kind, displayTarget, vanillaOption);
 
 			MenuEntry matchedByIdentity = findMatchingEntryByIdentity(finalEntries, ve);
 			if (matchedByIdentity != null)
 			{
 				// Still present -> not hidden
-				changed |= observedChanges.remove(hideObsKey) != null;
+				changed |= forget(kind, hideObsKey);
 
 				// Check if renamed in place (same target, different option text)
 				String currentOption = stripTags(matchedByIdentity.getOption());
@@ -620,8 +664,8 @@ class MenuChangeTracker
 						ConfigMenuChangeCollector.PLUGIN_OTHER,
 						MenuChange.ChangeType.RENAME,
 						kind,
-						ve.itemId,
-						targetName,
+						ve.getItemId(),
+						displayTarget,
 						vanillaOption,
 						currentOption,
 						"Observed"
@@ -631,7 +675,7 @@ class MenuChangeTracker
 				}
 				else
 				{
-					changed |= observedChanges.remove(renameObsKey) != null;
+					changed |= forget(kind, renameObsKey);
 				}
 				continue;
 			}
@@ -639,14 +683,14 @@ class MenuChangeTracker
 			// Check if present by option + target (e.g., cloned entry or moved to submenu)
 			if (containsOptionAndTarget(finalEntries, vanillaOption, stripTags(ve.rawTarget)))
 			{
-				changed |= observedChanges.remove(hideObsKey) != null;
+				changed |= forget(kind, hideObsKey);
 				continue;
 			}
 
 			// Entry disappeared -> hidden / removed by a plugin!
 			if (isHideExplained(kind, targetName, vanillaOption, snapshot))
 			{
-				changed |= observedChanges.remove(hideObsKey) != null;
+				changed |= forget(kind, hideObsKey);
 				continue;
 			}
 
@@ -654,8 +698,8 @@ class MenuChangeTracker
 				ConfigMenuChangeCollector.PLUGIN_OTHER,
 				MenuChange.ChangeType.HIDE,
 				kind,
-				ve.itemId,
-				targetName,
+				ve.getItemId(),
+				displayTarget,
 				null,
 				vanillaOption,
 				"Observed"
@@ -667,26 +711,34 @@ class MenuChangeTracker
 		return changed;
 	}
 
+	/**
+	 * Removes an observed change that no longer applies. Changes to players are listed once for everyone, so
+	 * one unaffected player does not mean the change is gone.
+	 */
+	private boolean forget(MenuChange.TargetKind kind, String key)
+	{
+		return kind != MenuChange.TargetKind.PLAYER && observedChanges.remove(key) != null;
+	}
+
+	/** Players are listed together, rather than recording the name of everyone the mouse passes over. */
+	private static String displayTarget(MenuChange.TargetKind kind, String targetName)
+	{
+		return kind == MenuChange.TargetKind.PLAYER ? ALL_PLAYERS : targetName;
+	}
+
 	private EntrySnapshot findVanillaTopEntry()
 	{
-		// Prefer pre-PostMenuSort snapshot if frameAdded is empty; otherwise pick the last
-		// non-deprioritized, non-Cancel entry that the engine inserted before plugins ran.
-		if (!frameAdded.isEmpty())
+		// Pick the last non-deprioritized, non-Cancel entry that the engine inserted before plugins ran,
+		// falling back to the top of the menu before PostMenuSort.
+		for (int i = frameAdded.size() - 1; i >= 0; i--)
 		{
-			for (int i = frameAdded.size() - 1; i >= 0; i--)
+			EntrySnapshot es = frameAdded.get(i);
+			if (!es.deprioritized && es.type != MenuAction.CANCEL && !isRuneLiteAction(es.type))
 			{
-				EntrySnapshot es = frameAdded.get(i);
-				if (!es.deprioritized && es.type != MenuAction.CANCEL && !isRuneLiteAction(es.type))
-				{
-					return es;
-				}
+				return es;
 			}
 		}
-		if (!preSortEntries.isEmpty())
-		{
-			return preSortEntries.get(preSortEntries.size() - 1);
-		}
-		return null;
+		return preSortTop;
 	}
 
 	private String getExpectedInventoryOption(
@@ -729,9 +781,9 @@ class MenuChangeTracker
 		switch (kind)
 		{
 			case WORN_ITEM:
-				if (vanillaTop.itemId >= 0 && (shift ? snapshot.mesShiftClickEnabled : snapshot.mesLeftClickEnabled))
+				if (vanillaTop.getItemId() >= 0 && (shift ? snapshot.mesShiftClickEnabled : snapshot.mesLeftClickEnabled))
 				{
-					String opt = configCollector.getMesWornItemSwapOption(vanillaTop.itemId, shift);
+					String opt = configCollector.getMesWornItemSwapOption(vanillaTop.getItemId(), shift);
 					return opt != null && opt.equalsIgnoreCase(finalOption);
 				}
 				return false;
@@ -752,9 +804,9 @@ class MenuChangeTracker
 				{
 					return true;
 				}
-				if (snapshot.mesNpcEnabled && vanillaTop.npcCompositionId >= 0)
+				if (snapshot.mesNpcEnabled && vanillaTop.getNpcCompositionId() >= 0)
 				{
-					String opt = configCollector.getMesNpcSwapOption(vanillaTop.npcCompositionId, shift);
+					String opt = configCollector.getMesNpcSwapOption(vanillaTop.getNpcCompositionId(), shift);
 					return opt != null && opt.equalsIgnoreCase(finalOption);
 				}
 				return false;
@@ -765,9 +817,9 @@ class MenuChangeTracker
 				}
 				return snapshot.groundItemsDeprioritizeHidden && WALK_HERE.equals(finalOption);
 			case UI:
-				return vanillaTop.widgetId > 0
+				return vanillaTop.getWidgetId() > 0
 					&& (shift ? snapshot.mesShiftClickEnabled : snapshot.mesLeftClickEnabled)
-					&& configCollector.hasMesUiSwap(vanillaTop.widgetId, vanillaTop.itemId, shift);
+					&& configCollector.hasMesUiSwap(vanillaTop.getWidgetId(), vanillaTop.getItemId(), shift);
 			default:
 				return false;
 		}
@@ -926,13 +978,13 @@ class MenuChangeTracker
 		{
 			return cleaned;
 		}
-		if (snapshot.itemId >= 0)
+		if (snapshot.getItemId() >= 0)
 		{
-			return getItemMeta(snapshot.itemId).name;
+			return getItemMeta(snapshot.getItemId()).name;
 		}
-		if (kind == MenuChange.TargetKind.UI && snapshot.widgetId > 0)
+		if (kind == MenuChange.TargetKind.UI && snapshot.getWidgetId() > 0)
 		{
-			return "UI #" + WidgetUtil.componentToInterface(snapshot.widgetId);
+			return "UI #" + WidgetUtil.componentToInterface(snapshot.getWidgetId());
 		}
 		return "";
 	}
@@ -1103,21 +1155,33 @@ class MenuChangeTracker
 		}
 	}
 
-	private static long computeFingerprint(boolean shift, int len, MenuEntry top, int addedCount)
+	/** Covers every entry before and after other plugins ran, so an unchanged menu can be skipped. */
+	private static long computeFingerprint(boolean shift, List<EntrySnapshot> added, MenuEntry[] finalEntries)
 	{
 		long h = shift ? 1L : 0L;
-		h = h * 31L + len;
-		h = h * 31L + addedCount;
-		if (top != null)
+		h = h * 31L + added.size();
+		for (EntrySnapshot es : added)
 		{
-			h = h * 31L + Objects.hashCode(top.getOption());
-			h = h * 31L + Objects.hashCode(top.getTarget());
-			h = h * 31L + Objects.hashCode(top.getType());
-			h = h * 31L + top.getIdentifier();
-			Widget w = top.getWidget();
-			h = h * 31L + (w != null ? w.getItemId() : -1);
+			h = hashEntry(h, es.rawOption, es.rawTarget, es.type, es.identifier);
 		}
-		return h;
+		for (MenuEntry entry : finalEntries)
+		{
+			if (entry != null)
+			{
+				h = hashEntry(h, entry.getOption(), entry.getTarget(), entry.getType(), entry.getIdentifier());
+			}
+		}
+		MenuEntry top = finalEntries[finalEntries.length - 1];
+		Widget w = top != null ? top.getWidget() : null;
+		return h * 31L + (w != null ? w.getItemId() : -1);
+	}
+
+	private static long hashEntry(long h, String option, String target, MenuAction type, int identifier)
+	{
+		h = h * 31L + Objects.hashCode(option);
+		h = h * 31L + Objects.hashCode(target);
+		h = h * 31L + (type != null ? type.getId() : -1);
+		return h * 31L + identifier;
 	}
 
 	private static String stripTags(String raw)

@@ -9,6 +9,7 @@ import java.awt.Point;
 import java.awt.image.BufferedImage;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -23,6 +24,7 @@ import javax.swing.JLabel;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTextField;
+import javax.swing.Timer;
 import javax.swing.border.Border;
 import javax.swing.border.EmptyBorder;
 import javax.swing.event.DocumentEvent;
@@ -41,8 +43,8 @@ import net.runelite.client.util.SwingUtil;
 /**
  * Side panel listing every changed right-click menu with two views:
  * <ul>
- *     <li><b>By Plugin</b> — filterable by the plugin making the change</li>
- *     <li><b>By Change</b> — filterable by what the menu is swapped to or what is hidden</li>
+ *     <li><b>By Plugin</b> - filterable by the plugin making the change</li>
+ *     <li><b>By Change</b> - filterable by what the menu is swapped to or what is hidden</li>
  * </ul>
  */
 class ViewCustomMenuSwapsPanel extends PluginPanel
@@ -52,6 +54,8 @@ class ViewCustomMenuSwapsPanel extends PluginPanel
 		BY_PLUGIN,
 		BY_CHANGE
 	}
+
+	static final int REFRESH_DELAY_MS = 150;
 
 	static final String FILTER_ALL = "__ALL__";
 	static final String FILTER_ALL_SWAPS = "__ALL_SWAPS__";
@@ -157,6 +161,10 @@ class ViewCustomMenuSwapsPanel extends PluginPanel
 	private final MaterialTab byPluginTab;
 	private final MaterialTab byChangeTab;
 
+	// Changes can be observed many times a second while the mouse moves, so refresh once for all of them
+	final Timer refreshTimer = new Timer(REFRESH_DELAY_MS, e -> refresh());
+
+	private List<MenuChange> loadedChanges;
 	private List<ChangeEntry> entries;
 	private ViewTab currentTab = ViewTab.BY_PLUGIN;
 	private String selectedPluginKey = FILTER_ALL;
@@ -170,6 +178,7 @@ class ViewCustomMenuSwapsPanel extends PluginPanel
 		super(false);
 		this.menuChangeTracker = menuChangeTracker;
 		this.itemManager = itemManager;
+		refreshTimer.setRepeats(false);
 
 		setLayout(new BorderLayout(0, 8));
 		setBackground(ColorScheme.DARK_GRAY_COLOR);
@@ -239,10 +248,12 @@ class ViewCustomMenuSwapsPanel extends PluginPanel
 	public void onDeactivate()
 	{
 		active = false;
+		refreshTimer.stop();
 	}
 
 	void reset()
 	{
+		loadedChanges = null;
 		entries = null;
 		selectedPluginKey = FILTER_ALL;
 		selectedChangeKey = FILTER_ALL;
@@ -262,9 +273,9 @@ class ViewCustomMenuSwapsPanel extends PluginPanel
 
 	void refreshIfActive()
 	{
-		if (active)
+		if (active && !refreshTimer.isRunning())
 		{
-			refresh();
+			refreshTimer.start();
 		}
 	}
 
@@ -272,11 +283,23 @@ class ViewCustomMenuSwapsPanel extends PluginPanel
 	{
 		menuChangeTracker.getMenuChanges(changes ->
 		{
+			if (changes.equals(loadedChanges))
+			{
+				return;
+			}
+			// Keep the rows of changes that are still there
+			Map<MenuChange, ChangeEntry> previous = new HashMap<>();
+			if (entries != null)
+			{
+				entries.forEach(entry -> previous.put(entry.change, entry));
+			}
 			List<ChangeEntry> loaded = new ArrayList<>(changes.size());
 			for (MenuChange change : changes)
 			{
-				loaded.add(new ChangeEntry(change));
+				ChangeEntry entry = previous.remove(change);
+				loaded.add(entry != null ? entry : new ChangeEntry(change));
 			}
+			loadedChanges = changes;
 			entries = loaded;
 			rebuildFilterOptions();
 			showRows();

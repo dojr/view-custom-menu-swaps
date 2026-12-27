@@ -9,6 +9,7 @@ import java.awt.Container;
 import java.awt.image.BufferedImage;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +31,7 @@ import net.runelite.api.MenuEntry;
 import net.runelite.api.NPCComposition;
 import net.runelite.api.ObjectComposition;
 import net.runelite.api.ParamID;
+import net.runelite.api.WorldType;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.MenuEntryAdded;
 import net.runelite.api.events.MenuOpened;
@@ -57,7 +59,10 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.atMost;
+import static org.mockito.Mockito.clearInvocations;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -143,6 +148,8 @@ public class ViewCustomMenuSwapsTest
 		itemNames.put(RING_OF_DUELING, "Ring of dueling(8)");
 
 		when(client.getGameState()).thenReturn(GameState.LOGGED_IN);
+		when(client.getWorldType()).thenAnswer(
+			i -> freeWorld ? EnumSet.noneOf(WorldType.class) : EnumSet.of(WorldType.MEMBERS));
 		when(pluginManager.getPlugins()).thenAnswer(i -> plugins);
 
 		when(itemManager.getItemComposition(anyInt())).thenAnswer(i ->
@@ -209,6 +216,7 @@ public class ViewCustomMenuSwapsTest
 			binder.bind(ViewCustomMenuSwapsPanel.class).in(Singleton.class);
 		});
 		SwingUtilities.invokeAndWait(() -> panel = injector.getInstance(ViewCustomMenuSwapsPanel.class));
+		panel.refreshTimer.setInitialDelay(0);
 	}
 
 	@Test
@@ -600,6 +608,198 @@ public class ViewCustomMenuSwapsTest
 		assertFalse(rows().stream().anyMatch(s -> s.contains("Hide Castle Wars")));
 	}
 
+	@Test
+	public void readsBuiltInSwapsUnderTheKeysMenuEntrySwapperSavesThem() throws Exception
+	{
+		registerPlugin("Menu Entry Swapper", true);
+		disableAllDefaultMesBuiltIns();
+		config.put("menuentryswapper.swapHomePortal", "FRIENDS_HOUSE");
+		config.put("menuentryswapper.swapKaramjaGloves", "GEM_MINE");
+		config.put("menuentryswapper.swapArdougneCloak", "MONASTERY");
+		config.put("menuentryswapper.swapRadasBlessing", "MOUNT_KARUULM");
+		config.put("menuentryswapper.swapMorytaniaLegs", "ECTOFUNTUS");
+		config.put("menuentryswapper.swapDesertAmulet", "NARDAH");
+		config.put("menuentryswapper.shopBuy", "BUY_10");
+		config.put("menuentryswapper.shopSell", "SELL_50");
+		config.put("menuentryswapper.swapGEAbort", "true");
+		config.put("menuentryswapper.swapPortalNexus", "true");
+		config.put("menuentryswapper.swapPrivate", "true");
+		config.put("menuentryswapper.swapTan", "true");
+
+		startPlugin();
+		openPanel();
+
+		// Bankers and the other default swaps are switched off, so only these are left
+		assertEquals(List.of(
+			"Menu Entry Swapper",
+			"Ardougne cloak: Wear -> Monastery teleport (Built-in)",
+			"Boss instances: Object · Shared -> Private (Built-in)",
+			"Desert amulet: Wear -> Nardah (Built-in)",
+			"Grand Exchange offers: Built-in · Shift: View offer -> Abort offer",
+			"House portal: Object · Enter -> Friend's house (Built-in)",
+			"Karamja gloves: Wear -> Gem mine (Built-in)",
+			"Morytania legs: Wear -> Ecto teleport (Built-in)",
+			"Portal Nexus: Object · -> Teleport Menu (Built-in)",
+			"Rada's blessing: Equip -> Mount karuulm (Built-in)",
+			"Shop inventory: Built-in · Shift: Value -> Sell 50",
+			"Shop items: Built-in · Shift: Value -> Buy 10",
+			"Tanning: Built-in · Tan 1 -> Tan All"), rows());
+	}
+
+	@Test
+	public void hoveringSwappedBankItemsOnlyReadsConfigWhenItLearnsAName() throws Exception
+	{
+		registerPlugin("Menu Entry Swapper", true);
+		disableAllDefaultMesBuiltIns();
+		int bankItems = InterfaceID.Bankmain.ITEMS;
+		String copperKey = "menuentryswapper.ui_" + bankItems + "_" + COPPER_ORE;
+		String daggerKey = "menuentryswapper.ui_" + bankItems + "_" + DRAGON_DAGGER;
+		configKeys.put("menuentryswapper.ui_", List.of(copperKey, daggerKey));
+		config.put(copperKey, "9");
+		config.put(daggerKey, "9");
+		startPlugin();
+		openPanel();
+
+		// The same op has a different name on each item
+		MenuEntry copper = bankEntry("Use", COPPER_ORE, 9);
+		MenuEntry dagger = bankEntry("Wield", DRAGON_DAGGER, 9);
+		simulateMenuFrame(List.of(new MenuEntryAdded(copper)), new MenuEntry[]{copper});
+		simulateMenuFrame(List.of(new MenuEntryAdded(dagger)), new MenuEntry[]{dagger});
+		assertEquals(List.of(
+			"Menu Entry Swapper",
+			"Copper ore: Bank · -> Use",
+			"Dragon dagger: Bank · -> Wield"), rows());
+
+		clearInvocations(configManager);
+		for (int i = 0; i < 5; i++)
+		{
+			simulateMenuFrame(List.of(new MenuEntryAdded(copper)), new MenuEntry[]{copper});
+			simulateMenuFrame(List.of(new MenuEntryAdded(dagger)), new MenuEntry[]{dagger});
+		}
+		verify(configManager, never()).getConfigurationKeys(anyString());
+	}
+
+	@Test
+	public void unchangedMenusAreSkippedButEveryTargetIsStillObserved() throws Exception
+	{
+		startPlugin();
+		openPanel();
+
+		// Both menus look the same from the top: Walk here, with one entry below it
+		MenuEntry walkHere = entry("Walk here", "", MenuAction.WALK, 0);
+		for (String name : List.of("Portal", "Altar"))
+		{
+			MenuEntry enter = entry("Enter", name, MenuAction.GAME_OBJECT_FIRST_OPTION, name.length());
+			simulateMenuFrame(List.of(new MenuEntryAdded(enter)), new MenuEntry[]{enter, walkHere});
+		}
+		assertEquals(List.of(
+			"Other plugins",
+			"Altar: Object · Enter -> Walk here (Observed)",
+			"Portal: Object · Enter -> Walk here (Observed)"), rows());
+
+		// The same menu again is not looked up any further
+		MenuEntry enter = entry("Enter", "Altar", MenuAction.GAME_OBJECT_FIRST_OPTION, 5);
+		simulateMenuFrame(List.of(new MenuEntryAdded(enter)), new MenuEntry[]{enter, walkHere});
+		verify(enter, never()).getWidget();
+		verify(enter, never()).getNpc();
+	}
+
+	@Test
+	public void areaLoadsKeepCachedDefinitions() throws Exception
+	{
+		registerPlugin("Menu Entry Swapper", true);
+		ViewCustomMenuSwapsPlugin plugin = startPlugin();
+		openPanel();
+		GameStateChanged loggedIn = new GameStateChanged();
+		loggedIn.setGameState(GameState.LOGGED_IN);
+		plugin.onGameStateChanged(loggedIn);
+		settle();
+
+		clearInvocations(configManager);
+		plugin.onGameStateChanged(loggedIn);
+		settle();
+		verify(configManager, never()).getConfigurationKeys(anyString());
+
+		freeWorld = true;
+		plugin.onGameStateChanged(loggedIn);
+		settle();
+		verify(configManager, times(1)).getConfigurationKeys("menuentryswapper.item_");
+	}
+
+	@Test
+	public void playersAreListedTogetherWithoutNames() throws Exception
+	{
+		registerPlugin("Custom Menu Swaps", true);
+		config.put("hotkeyablemenuswaps.customHides", "trade with, bob*");
+		ViewCustomMenuSwapsPlugin plugin = startPlugin();
+		openPanel();
+
+		// A rule for one player's name is still recognised
+		hoverPlayerWithTradeHidden("Bob (level-3)", 1);
+		assertEquals(List.of("Custom Menu Swaps", "bob*: Hide trade with"), rows());
+
+		hoverPlayerWithTradeHidden("Zezima (level-126)", 2);
+		hoverPlayerWithTradeHidden("Durial (level-90)", 3);
+		// An unaffected player doesn't make the row disappear
+		MenuEntry trade = entry("Trade with", "Lynx (level-50)", MenuAction.PLAYER_FOURTH_OPTION, 4);
+		simulateMenuFrame(List.of(new MenuEntryAdded(trade)), new MenuEntry[]{trade});
+		hoverPlayerWithTradeHidden("Bob (level-3)", 1);
+		assertEquals(List.of(
+			"Custom Menu Swaps",
+			"bob*: Hide trade with",
+			"Other plugins",
+			"Players: Player · Hide Trade with (Observed)"), rows());
+
+		// Changing rules starts over
+		ConfigChanged changed = new ConfigChanged();
+		changed.setGroup("hotkeyablemenuswaps");
+		changed.setKey("customHides");
+		plugin.onConfigChanged(changed);
+		settle();
+		assertEquals(List.of("Custom Menu Swaps", "bob*: Hide trade with"), rows());
+	}
+
+	@Test
+	public void rapidUpdatesRefreshThePanelOnce() throws Exception
+	{
+		ViewCustomMenuSwapsPlugin plugin = startPlugin();
+		openPanel();
+		panel.refreshTimer.setInitialDelay(ViewCustomMenuSwapsPanel.REFRESH_DELAY_MS);
+		clearInvocations(client);
+
+		ConfigChanged changed = new ConfigChanged();
+		changed.setGroup("menuentryswapper");
+		for (int i = 0; i < 20; i++)
+		{
+			plugin.onConfigChanged(changed);
+		}
+		settle();
+		// Loading changes for the panel checks the game state once
+		verify(client, times(1)).getGameState();
+
+		// Nothing is left scheduled once the plugin stops
+		plugin.onConfigChanged(changed);
+		onEdt(plugin::shutDown);
+		assertFalse(panel.refreshTimer.isRunning());
+	}
+
+	private void hoverPlayerWithTradeHidden(String name, int id) throws Exception
+	{
+		MenuEntry follow = entry("Follow", name, MenuAction.PLAYER_THIRD_OPTION, id);
+		MenuEntry trade = entry("Trade with", name, MenuAction.PLAYER_FOURTH_OPTION, id);
+		simulateMenuFrame(List.of(new MenuEntryAdded(trade), new MenuEntryAdded(follow)), new MenuEntry[]{follow});
+	}
+
+	private MenuEntry bankEntry(String option, int itemId, int op)
+	{
+		Widget widget = mock(Widget.class);
+		when(widget.getId()).thenReturn(InterfaceID.Bankmain.ITEMS);
+		when(widget.getItemId()).thenReturn(itemId);
+		MenuEntry e = entry(option, itemNames.get(itemId), MenuAction.CC_OP, op);
+		when(e.getWidget()).thenReturn(widget);
+		return e;
+	}
+
 	private Plugin registerPlugin(String name, boolean active)
 	{
 		Plugin plugin = mock(Plugin.class);
@@ -612,7 +812,7 @@ public class ViewCustomMenuSwapsTest
 	private void disableAllDefaultMesBuiltIns()
 	{
 		for (String key : List.of(
-			"swapBank", "swapExchange", "swapTravel", "swapTrade", "swapPay",
+			"swapBanker", "swapExchange", "swapTravel", "swapTrade", "swapPay",
 			"swapAssignment", "swapAdmire", "swapBirdhouseEmpty", "swapChase",
 			"swapHelp", "swapQuick", "swapBoxTrap", "swapAbyssTeleport"))
 		{
@@ -753,6 +953,10 @@ public class ViewCustomMenuSwapsTest
 		{
 			clientThread.runFrame();
 			onEdt(() -> {});
+			while (panel.refreshTimer.isRunning())
+			{
+				Thread.sleep(1);
+			}
 		}
 	}
 

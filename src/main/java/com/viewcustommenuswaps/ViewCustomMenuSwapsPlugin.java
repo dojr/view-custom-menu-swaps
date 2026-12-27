@@ -43,7 +43,7 @@ public class ViewCustomMenuSwapsPlugin extends Plugin
 		menuChangeTracker.register(eventBus);
 
 		panel = injector.getInstance(ViewCustomMenuSwapsPanel.class);
-		menuChangeTracker.setChangeListener(() -> SwingUtilities.invokeLater(panel::refreshIfActive));
+		menuChangeTracker.setChangeListener(this::refreshPanel);
 
 		final BufferedImage icon = ImageUtil.loadImageResource(ViewCustomMenuSwapsPlugin.class, "icon.png");
 		navButton = NavigationButton.builder()
@@ -66,9 +66,13 @@ public class ViewCustomMenuSwapsPlugin extends Plugin
 			navButton = null;
 		}
 		menuChangeTracker.setChangeListener(() -> {});
-		panel = null;
-		menuChangeTracker.clear();
+		if (panel != null)
+		{
+			panel.onDeactivate();
+			panel = null;
+		}
 		menuChangeTracker.unregister(eventBus);
+		menuChangeTracker.clear();
 		log.debug("View Custom Menu Swaps stopped");
 	}
 
@@ -76,7 +80,13 @@ public class ViewCustomMenuSwapsPlugin extends Plugin
 	public void onProfileChanged(ProfileChanged event)
 	{
 		menuChangeTracker.clear();
-		SwingUtilities.invokeLater(panel::reset);
+		SwingUtilities.invokeLater(() ->
+		{
+			if (panel != null)
+			{
+				panel.reset();
+			}
+		});
 	}
 
 	@Subscribe
@@ -85,7 +95,7 @@ public class ViewCustomMenuSwapsPlugin extends Plugin
 		if (ConfigMenuChangeCollector.isTrackedConfigGroup(event.getGroup()))
 		{
 			menuChangeTracker.invalidateConfig();
-			SwingUtilities.invokeLater(panel::refreshIfActive);
+			refreshPanel();
 		}
 	}
 
@@ -93,17 +103,27 @@ public class ViewCustomMenuSwapsPlugin extends Plugin
 	public void onPluginChanged(PluginChanged event)
 	{
 		menuChangeTracker.clear();
-		SwingUtilities.invokeLater(panel::refreshIfActive);
+		refreshPanel();
 	}
 
 	@Subscribe
 	public void onGameStateChanged(GameStateChanged event)
 	{
-		// Members items lose their options on free worlds
-		if (event.getGameState() == GameState.LOGGED_IN)
+		if (event.getGameState() == GameState.LOGGED_IN && menuChangeTracker.onLoggedIn())
 		{
-			menuChangeTracker.clearItemDefinitions();
-			SwingUtilities.invokeLater(panel::refreshIfActive);
+			refreshPanel();
 		}
+	}
+
+	/** Safe from any thread: the panel is only set and cleared on the EDT. */
+	private void refreshPanel()
+	{
+		SwingUtilities.invokeLater(() ->
+		{
+			if (panel != null)
+			{
+				panel.refreshIfActive();
+			}
+		});
 	}
 }
