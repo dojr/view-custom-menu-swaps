@@ -127,6 +127,7 @@ public class ViewCustomMenuSwapsTest
 	private final ItemManager itemManager = mock(ItemManager.class);
 	private final ConfigManager configManager = mock(ConfigManager.class);
 	private final PluginManager pluginManager = mock(PluginManager.class);
+	private final EventBus eventBus = new EventBus();
 	private final Gson gson = new Gson();
 
 	private boolean freeWorld;
@@ -203,7 +204,7 @@ public class ViewCustomMenuSwapsTest
 			binder.bind(ConfigManager.class).toInstance(configManager);
 			binder.bind(PluginManager.class).toInstance(pluginManager);
 			binder.bind(ClientToolbar.class).toInstance(mock(ClientToolbar.class));
-			binder.bind(EventBus.class).toInstance(mock(EventBus.class));
+			binder.bind(EventBus.class).toInstance(eventBus);
 			binder.bind(Gson.class).toInstance(gson);
 			binder.bind(ViewCustomMenuSwapsPanel.class).in(Singleton.class);
 		});
@@ -630,6 +631,7 @@ public class ViewCustomMenuSwapsTest
 			}
 		};
 		injector.injectMembers(plugin);
+		eventBus.register(plugin);
 		onEdt(plugin::startUp);
 		return plugin;
 	}

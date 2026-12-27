@@ -40,7 +40,7 @@ public class ViewCustomMenuSwapsPlugin extends Plugin
 	@Override
 	protected void startUp()
 	{
-		eventBus.register(menuChangeTracker);
+		menuChangeTracker.register(eventBus);
 
 		panel = injector.getInstance(ViewCustomMenuSwapsPanel.class);
 		menuChangeTracker.setChangeListener(() -> SwingUtilities.invokeLater(panel::refreshIfActive));
@@ -60,12 +60,15 @@ public class ViewCustomMenuSwapsPlugin extends Plugin
 	@Override
 	protected void shutDown()
 	{
-		clientToolbar.removeNavigation(navButton);
-		navButton = null;
+		if (navButton != null)
+		{
+			clientToolbar.removeNavigation(navButton);
+			navButton = null;
+		}
 		menuChangeTracker.setChangeListener(() -> {});
 		panel = null;
 		menuChangeTracker.clear();
-		eventBus.unregister(menuChangeTracker);
+		menuChangeTracker.unregister(eventBus);
 		log.debug("View Custom Menu Swaps stopped");
 	}
 

@@ -30,7 +30,7 @@ import net.runelite.api.gameval.InterfaceID;
 import net.runelite.api.widgets.Widget;
 import net.runelite.api.widgets.WidgetUtil;
 import net.runelite.client.callback.ClientThread;
-import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.game.ItemManager;
 import net.runelite.client.util.Text;
 
@@ -132,9 +132,29 @@ class MenuChangeTracker
 	private final List<EntrySnapshot> preOpenedEntries = new ArrayList<>();
 	private final Map<String, MenuChange> observedChanges = new LinkedHashMap<>();
 	private final Map<Integer, ItemMeta> itemMetaCache = new HashMap<>();
+	private final List<EventBus.Subscriber> subscriptions = new ArrayList<>();
 
 	private ConfigMenuChangeCollector.Snapshot cachedConfigSnapshot;
 	private long lastHoverFingerprint = Long.MIN_VALUE;
+
+	void register(EventBus eventBus)
+	{
+		unregister(eventBus);
+		subscriptions.add(eventBus.register(MenuEntryAdded.class, this::onMenuEntryAdded, Float.MAX_VALUE));
+		subscriptions.add(eventBus.register(PostMenuSort.class, this::onPostMenuSortBefore, Float.MAX_VALUE));
+		subscriptions.add(eventBus.register(PostMenuSort.class, this::onPostMenuSortAfter, -Float.MAX_VALUE));
+		subscriptions.add(eventBus.register(MenuOpened.class, this::onMenuOpenedBefore, Float.MAX_VALUE));
+		subscriptions.add(eventBus.register(MenuOpened.class, this::onMenuOpenedAfter, -Float.MAX_VALUE));
+	}
+
+	void unregister(EventBus eventBus)
+	{
+		for (EventBus.Subscriber sub : subscriptions)
+		{
+			eventBus.unregister(sub);
+		}
+		subscriptions.clear();
+	}
 
 	void invalidateConfig()
 	{
@@ -170,8 +190,7 @@ class MenuChangeTracker
 	}
 
 	// Capture every vanilla entry the game engine inserts before plugins touch it
-	@Subscribe(priority = Float.MAX_VALUE)
-	public void onMenuEntryAdded(MenuEntryAdded event)
+	void onMenuEntryAdded(MenuEntryAdded event)
 	{
 		if (client.isMenuOpen() || client.isWidgetSelected())
 		{
@@ -198,8 +217,7 @@ class MenuChangeTracker
 	}
 
 	// Snapshot the sorted menu before any plugin's PostMenuSort runs
-	@Subscribe(priority = Float.MAX_VALUE)
-	public void onPostMenuSortBefore(PostMenuSort event)
+	void onPostMenuSortBefore(PostMenuSort event)
 	{
 		preSortEntries.clear();
 		if (client.isMenuOpen() || client.isWidgetSelected())
@@ -226,8 +244,7 @@ class MenuChangeTracker
 	}
 
 	// Compare the final menu after all plugins have modified it
-	@Subscribe(priority = -Float.MAX_VALUE)
-	public void onPostMenuSortAfter(PostMenuSort event)
+	void onPostMenuSortAfter(PostMenuSort event)
 	{
 		try
 		{
@@ -274,8 +291,7 @@ class MenuChangeTracker
 		}
 	}
 
-	@Subscribe(priority = Float.MAX_VALUE)
-	public void onMenuOpenedBefore(MenuOpened event)
+	void onMenuOpenedBefore(MenuOpened event)
 	{
 		preOpenedEntries.clear();
 		MenuEntry[] entries = event.getMenuEntries();
@@ -292,8 +308,7 @@ class MenuChangeTracker
 		}
 	}
 
-	@Subscribe(priority = -Float.MAX_VALUE)
-	public void onMenuOpenedAfter(MenuOpened event)
+	void onMenuOpenedAfter(MenuOpened event)
 	{
 		try
 		{
